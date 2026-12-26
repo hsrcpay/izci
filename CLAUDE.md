@@ -17,14 +17,14 @@ An observability server in xlang: logs now, later traces, metrics, alerts and a 
 | `src/store` | the journal, the catalog, the segments; the only one that reads and writes objects | know HTTP or queries |
 | `src/ingest` | bodies to records, and the rules every record goes through | know HTTP |
 | `src/query` | reads a query and runs it on the pieces the store gives | know HTTP |
-| `src/auth` | API keys | |
+| `src/auth` | API keys, dashboard users, passwords and sessions | know HTTP |
 | `src/http` | routes; the only one besides `src/main.xl` that uses xl-web | |
 
 - `src/json.xl` is the only file that names the package of the JSON reader. xl-web will change when HTTP leaves xl-std; keep it that way.
 - The name of the product stands in `src/name.xl`, `xlang.toml`, `release-please-config.json`, `test/` and the documents only.
 - `src/store/index.xl` is the facade of the store. A `Store` must not move after `start`.
 - An acknowledged record must survive `kill -9`. `test/e2e.py` checks that.
-- What a released version wrote must stay readable: `docs/storage.md`.
+- What a released version wrote must stay readable: `docs/storage.md`. A new member of the catalog is `@optional`.
 - Tests that use helpers under `#if test` stand under it too.
 
 ## Documents

@@ -25,7 +25,7 @@ export { News, StreamInfo } from "facts"
 export { Part, partOf } from "journal"
 export { Objects } from "objects"
 export { Piece, PieceReader, pieceOfPart } from "piece"
-export { ApiKey, State, emptyState, randomName } from "state"
+export { ApiKey, Session, State, User, emptyState, randomName } from "state"
 export { Disk, openDisk } from "disk"
 export { S3, S3Settings } from "s3"
 

@@ -1,14 +1,15 @@
 // The program: reads the settings, opens the store and serves the API until it is told to stop.
-from "std" import Option, Result
+from "std" import String, Option, Result, format
 from "std/thread/thread" import sleepMs
 from "github.com/hasirciogluhq/xl-cmd" import Cmd, Context, Exit
 from "github.com/hasirciogluhq/xl-log" import Logger, Output, error, field, info, warn
 from "github.com/hasirciogluhq/xl-web" import Router, Server
 from "auth/keys" import adminOf
+from "auth/throttle" import Throttle
 from "config" import Config, addSettings, readConfig
-from "http/index" import App, addRoutes
+from "http/index" import App, ServerInfo, addRoutes
 from "name" import NAME, VERSION
-from "store/index" import Disk, Objects, S3, Store, StoreError, describe, openDisk
+from "store/index" import Disk, Objects, S3, S3Settings, Store, StoreError, describe, openDisk
 
 /// During a deploy the old process may hold the directory for a while.
 const LOCK_TRIES = 30
@@ -73,6 +74,8 @@ fn serveFrom(objects: Objects, config: *Config, log: *Logger) -> i32 {
     app.rules = &config.rules
     app.admin = adminOf(&config.adminName, &config.adminPassword)
     app.queryTimeoutMs = config.queryTimeoutMs
+    app.throttle = Throttle()
+    app.info = infoOf(config)
     local router = Router()
     addRoutes(&router, &app, config.maxBody)
     local server = Server(&router)
@@ -86,6 +89,25 @@ fn serveFrom(objects: Objects, config: *Config, log: *Logger) -> i32 {
     store.stop()                    // no request is left that waits for it
     info(log, "stopped")
     return code
+}
+
+fn infoOf(config: *Config) -> ServerInfo {
+    local info = ServerInfo()
+    info.settings = config.shown.clone()
+    info.storage = String("disk")
+    info.location = config.dataDir.clone()
+    info.endpoint = String()
+    switch config.s3 {
+        case Option.Some(s) { useBucket(&info, &s) }
+        case Option.None { }
+    }
+    return info
+}
+
+fn useBucket(info: *ServerInfo, s: *S3Settings) {
+    info.storage = String("s3")
+    info.location = s.prefix.length() > 0 ? format("{}/{}", &s.bucket, &s.prefix) : s.bucket.clone()
+    info.endpoint = s.endpoint.clone()
 }
 
 /// The log has a line of its own.

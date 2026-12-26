@@ -1,0 +1,161 @@
+// Login and logout of the dashboard, and one's own password.
+from "std" import String, Vec, Option, Result, sysClockNanos
+from "github.com/hasirciogluhq/xl-fiber/blocking" import blocking
+from "github.com/hasirciogluhq/xl-web" import Cookie, Problem, Request, Response, empty, json, problem
+from "../auth/keys" import Admin, Scope, hashOf
+from "../auth/password" import MAX_PASSWORD, checkPassword, hashPassword
+from "../auth/users" import SESSION_SECONDS, addSession, endSessionsOf, findUser, newToken, passwordProblem, removeSession
+from "../json" import jsonable
+from "../store/index" import State
+from "app" import App, DASHBOARD_HEADER, SESSION_COOKIE, storeProblem
+
+@jsonable
+class Credentials {
+    username: String
+    password: String
+}
+
+@jsonable
+class NewPassword {
+    current: String
+    password: String
+}
+
+/// Who is logged in.
+@jsonable
+class Me {
+    username: String
+    role: String
+    fromSettings: bool      // the administrator of --admin-user, whose password is not changed here
+}
+
+fn me(username: *String, role: str, fromSettings: bool) -> Me {
+    local out = Me()
+    out.username = username.clone()
+    out.role = String(role)
+    out.fromSettings = fromSettings
+    return out
+}
+
+fn sessionCookie(req: *Request, value: *String, maxAge: i64) -> Cookie {
+    local c = Cookie(SESSION_COOKIE, value.asStr())
+    c.maxAge = maxAge
+    c.sameSite = "Strict"
+    // The server itself speaks HTTP only; a proxy in front that speaks HTTPS says so.
+    c.secure = req.header("X-Forwarded-Proto") == "https"
+    return c
+}
+
+/// Whether the password fits, off the thread of the connections because it takes long. 429 when there were too many failures.
+fn verify(app: *App, req: *Request, name: *String, password: *String, hash: *String) -> Result<bool, Problem> {
+    if !app.throttle.start(name, sysClockNanos()) { return Result.Err(problem(429, "too many attempts; try again in a few minutes")) }
+    local ok = false
+    local out = &ok
+    blocking(req.fiber(), || { *out = checkPassword(password, hash) })
+    app.throttle.done(name, ok, sysClockNanos())
+    return Result.Ok(ok)
+}
+
+/// `POST /api/v1/session`
+export fn postSession(app: *App, req: *Request) -> Result<Response, Problem> {
+    local body = req.json<Credentials>()?
+    local wrong = problem(401, "the username or the password is wrong")
+    if body.password.length() > MAX_PASSWORD { return Result.Err(wrong) }
+    local fromSettings = body.username.equals(&app.admin.name)
+    local role = String("admin")
+    if fromSettings {
+        if !app.throttle.start(&body.username, sysClockNanos()) { return Result.Err(problem(429, "too many attempts; try again in a few minutes")) }
+        local ok = hashOf(&body.password).equals(&app.admin.secretHash)
+        app.throttle.done(&body.username, ok, sysClockNanos())
+        if !ok { return Result.Err(wrong) }
+    } else {
+        local hash = String()
+        local enabled = false
+        local state = app.store.state()
+        switch findUser(state.get(), &body.username) {
+            case Option.Some(u) {
+                hash = u.hash.clone()
+                enabled = u.enabled
+                role = u.role.clone()
+            }
+            case Option.None { }        // the check takes as long all the same
+        }
+        if !verify(app, req, &body.username, &body.password, &hash)? || !enabled { return Result.Err(wrong) }
+    }
+    local token = newToken()
+    local (name, secret, admin) = (&body.username, &token, &app.admin)
+    local at = sysClockNanos()
+    switch app.store.change(req.fiber(), |s: *State| -> bool {
+        addSession(s, name, secret, fromSettings ? Option.Some(admin) : Option.None, at)
+        return true
+    }) {
+        case Result.Err(e) { return Result.Err(storeProblem(&e)) }
+        case Result.Ok(_) { }
+    }
+    local who = me(&body.username, role.asStr(), fromSettings)
+    local answer = json(&who)
+    local cookie = sessionCookie(req, &token, SESSION_SECONDS)
+    answer.cookie(&cookie)
+    return Result.Ok(answer)
+}
+
+/// `GET /api/v1/session`
+export fn getSession(app: *App, req: *Request) -> Result<Response, Problem> {
+    local grant = app.authorize(req, Scope.Query)?
+    if grant.user.length() == 0 { return Result.Err(problem(404, "an API key has no session")) }
+    local state = app.store.state()
+    local fromSettings = findUser(state.get(), &grant.user).isNone() || grant.user.equals(&app.admin.name)
+    local who = me(&grant.user, grant.allows(Scope.Admin) ? "admin" : "viewer", fromSettings)
+    return Result.Ok(json(&who))
+}
+
+/// `DELETE /api/v1/session`: logs out. It works also when the session is over.
+export fn deleteSession(app: *App, req: *Request) -> Result<Response, Problem> {
+    if req.header(DASHBOARD_HEADER).len == 0 { return Result.Err(problem(403, "the header X-Izci is needed")) }
+    local token = req.cookie(SESSION_COOKIE)
+    if token.isSome() {
+        local which = token.unwrap()
+        local w = &which
+        switch app.store.change(req.fiber(), |s: *State| removeSession(s, w)) {
+            case Result.Err(e) { return Result.Err(storeProblem(&e)) }
+            case Result.Ok(_) { }
+        }
+    }
+    local answer = empty(204)
+    local none = String()
+    local cookie = sessionCookie(req, &none, 0)
+    answer.cookie(&cookie)
+    return Result.Ok(answer)
+}
+
+/// `PUT /api/v1/session/password`: one's own. Every session of the user ends, also this one.
+export fn putPassword(app: *App, req: *Request) -> Result<Response, Problem> {
+    local grant = app.authorize(req, Scope.Query)?
+    local body = req.json<NewPassword>()?
+    local state = app.store.state()
+    local found = findUser(state.get(), &grant.user)
+    if grant.user.length() == 0 || grant.user.equals(&app.admin.name) || found.isNone() {
+        return Result.Err(problem(409, "the password of this account is not kept here"))
+    }
+    local why = passwordProblem(&body.password)
+    if why.len > 0 { return Result.Err(problem(422, why)) }
+    local old = found.unwrap().hash.clone()
+    if body.current.length() > MAX_PASSWORD || !verify(app, req, &grant.user, &body.current, &old)? {
+        return Result.Err(problem(422, "current: the password is wrong"))
+    }
+    local hash = String()
+    local (out, password) = (&hash, &body.password)
+    blocking(req.fiber(), || { *out = hashPassword(password) })
+    local (name, made) = (&grant.user, &hash)
+    switch app.store.change(req.fiber(), |s: *State| -> bool {
+        switch findUser(s, name) {
+            case Option.Some(u) { u.hash = made.clone() }
+            case Option.None { return false }
+        }
+        endSessionsOf(s, name)
+        return true
+    }) {
+        case Result.Err(e) { return Result.Err(storeProblem(&e)) }
+        case Result.Ok(_) { return Result.Ok(empty(204)) }
+    }
+}

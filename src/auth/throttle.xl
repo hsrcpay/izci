@@ -1,0 +1,79 @@
+// Slows down guessing of passwords: after some failures a name is refused for a while, and only a few hashes are computed at once,
+// because each takes memory and time.
+from "std" import String, HashMap, Option, Mutex, mutexLock, mutexUnlock, assert
+
+const FAILURES = 10
+const WINDOW_NANOS = 300000000000
+const AT_ONCE = 4
+/// Names that are remembered; above it all are forgotten, so that nobody can fill the memory with made-up ones.
+const NAMES = 10000
+
+struct Tries { count: i64, since: i64 }
+
+export class Throttle {
+    lock: Mutex
+    failed: HashMap<String, Tries>
+    running: i64
+
+    fn init(self) {
+        self.failed = HashMap<String, Tries>()
+        self.running = 0
+    }
+}
+
+impl Throttle {
+    /// Whether an attempt may start now. `done` must follow when it may.
+    fn start(self: *Throttle, name: *String, now: i64) -> bool {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        if self.running >= AT_ONCE { return false }
+        switch self.failed.get(name.clone()) {
+            case Option.Some(t) { if t.count >= FAILURES && now - t.since < WINDOW_NANOS { return false } }
+            case Option.None { }
+        }
+        self.running += 1
+        return true
+    }
+
+    fn done(self: *Throttle, name: *String, ok: bool, now: i64) {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        self.running -= 1
+        if ok {
+            self.failed.remove(name.clone())
+            return
+        }
+        switch self.failed.get(name.clone()) {
+            case Option.Some(t) {
+                if now - t.since >= WINDOW_NANOS { *t = Tries { count: 1, since: now } }
+                else { t.count += 1 }
+            }
+            case Option.None {
+                if self.failed.length() >= NAMES { self.failed = HashMap<String, Tries>() }
+                self.failed.put(name.clone(), Tries { count: 1, since: now })
+            }
+        }
+    }
+}
+
+@test fn manyFailuresCloseANameForAWhile() {
+    local t = Throttle()
+    local (ann, bob) = (String("ann"), String("bob"))
+    for i in 0..FAILURES {
+        assert!(t.start(&ann, 1))
+        t.done(&ann, false, 1)
+    }
+    assert!(!t.start(&ann, 2) && t.start(&bob, 2))
+    t.done(&bob, true, 2)
+    assert!(t.start(&ann, 1 + WINDOW_NANOS))
+    t.done(&ann, true, 1 + WINDOW_NANOS)
+}
+
+@test fn onlyAFewAtOnce() {
+    local t = Throttle()
+    local name = String("a")
+    for i in 0..AT_ONCE { assert!(t.start(&name, 1)) }
+    assert!(!t.start(&name, 1))
+    t.done(&name, true, 1)
+    assert!(t.start(&name, 1))
+}

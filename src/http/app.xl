@@ -3,8 +3,23 @@ from "std" import String, Vec, Option, Result, format, sysClockNanos
 from "github.com/hasirciogluhq/xl-log" import Logger, error, field
 from "github.com/hasirciogluhq/xl-web" import Next, Problem, Request, Response, bytes, problem
 from "../auth/keys" import Admin, Grant, Scope, grantOf, scopeName, splitToken
+from "../auth/throttle" import Throttle
+from "../auth/users" import grantOfSession
 from "../ingest/intake" import Rules
 from "../store/index" import Store, StoreError, describe
+
+/// The cookie of a login to the dashboard.
+export const SESSION_COOKIE = "izci_session"
+/// Every request of the dashboard that changes something has this header. A page of another site cannot set it without being allowed.
+export const DASHBOARD_HEADER = "X-Izci"
+
+/// What the dashboard shows about the server: fixed at its start.
+export class ServerInfo {
+    storage: String             // "disk" or "s3"
+    location: String            // the directory, or bucket and prefix
+    endpoint: String            // of the bucket
+    settings: String            // a JSON array, without secrets
+}
 
 /// It outlives the server, and handlers on every thread read it.
 export class App {
@@ -13,22 +28,33 @@ export class App {
     rules: *Rules
     admin: Admin
     queryTimeoutMs: i64
+    throttle: Throttle          // of the logins
+    info: ServerInfo
 }
 
 impl App {
-    /// The grant of the request, or 401 without a valid key and 403 when the key is for other things.
+    /// The grant of the request, or 401 without a valid key or login and 403 when it is for other things. A key or a password in
+    /// `Authorization` comes first; without it the session cookie counts.
     fn authorize(self: *App, req: *Request, scope: Scope) -> Result<Grant, Problem> {
-        local given = credentials(req)
-        if given.isNone() { return Result.Err(problem(401, "send an API key: `Authorization: Bearer <id>.<secret>`, or as Basic")) }
-        local (id, secret) = given.unwrap()
         local state = self.store.state()
-        switch grantOf(&self.admin, &state.get().keys, &id, &secret) {
-            case Option.None { return Result.Err(problem(401, "the API key is not valid")) }
-            case Option.Some(grant) {
-                if !grant.allows(scope) { return Result.Err(problem(403, format("the API key does not have the scope `{}`", scopeName(scope)))) }
-                return Result.Ok(grant)
+        local grant: Option<Grant> = Option.None
+        local given = credentials(req)
+        if given.isSome() {
+            local (id, secret) = given.unwrap()
+            grant = grantOf(&self.admin, &state.get().keys, &id, &secret)
+            if grant.isNone() { return Result.Err(problem(401, "the API key is not valid")) }
+        } else {
+            local token = req.cookie(SESSION_COOKIE)
+            if token.isNone() { return Result.Err(problem(401, "send an API key: `Authorization: Bearer <id>.<secret>`, or as Basic")) }
+            grant = grantOfSession(&self.admin, state.get(), &token.unwrap(), sysClockNanos())
+            if grant.isNone() { return Result.Err(problem(401, "the session is over; log in again")) }
+            if req.method() != "GET" && req.method() != "HEAD" && req.header(DASHBOARD_HEADER).len == 0 {
+                return Result.Err(problem(403, "a request with a session cookie that changes something needs the header X-Izci"))
             }
         }
+        local found = grant.unwrap()
+        if !found.allows(scope) { return Result.Err(problem(403, format("this needs the scope `{}`", scopeName(scope)))) }
+        return Result.Ok(found)
     }
 }
 
@@ -63,7 +89,10 @@ export fn failures(app: *App, req: *Request, next: *Next) -> Response {
     local started = sysClockNanos()
     local r = next.run(req)
     if r.status == 503 { r.headers.set("Retry-After", "5") }
-    if r.status == 401 { r.headers.set("WWW-Authenticate", "Bearer, Basic realm=\"api\"") }
+    // Not for the dashboard: a browser would open its own login window.
+    if r.status == 401 && req.header("Sec-Fetch-Mode").len == 0 && req.header(DASHBOARD_HEADER).len == 0 {
+        r.headers.set("WWW-Authenticate", "Bearer, Basic realm=\"api\"")
+    }
     if r.status >= 500 {
         error(app.log, "a request failed", field("method", req.method()), field("path", req.path()), field("status", r.status),
             field("ms", (sysClockNanos() - started) / 1000000))

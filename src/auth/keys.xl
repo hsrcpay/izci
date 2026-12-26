@@ -26,6 +26,7 @@ export fn adminOf(name: *String, secret: *String) -> Admin { return Admin { name
 
 /// What whoever sent a request may do.
 export struct Grant {
+    user: String                // the one who is logged in; empty for a key
     scopes: Vec<String>
     streams: Vec<String>        // none stands for all
 }
@@ -48,12 +49,12 @@ impl Grant {
 export fn grantOf(admin: *Admin, keys: *Vec<ApiKey>, id: *String, secret: *String) -> Option<Grant> {
     local hash = hashOf(secret)
     if id.equals(&admin.name) && sameHash(&hash, &admin.secretHash) {
-        local all = Grant { scopes: Vec<String>(), streams: Vec<String>() }
+        local all = Grant { user: String(), scopes: Vec<String>(), streams: Vec<String>() }
         all.scopes.push(String("admin"))
         return Option.Some(all)
     }
     for k in *keys {
-        if k.id.equals(id) && sameHash(&hash, &k.hash) { return Option.Some(Grant { scopes: k.scopes.clone(), streams: k.streams.clone() }) }
+        if k.id.equals(id) && sameHash(&hash, &k.hash) { return Option.Some(Grant { user: String(), scopes: k.scopes.clone(), streams: k.streams.clone() }) }
     }
     return Option.None
 }
@@ -111,7 +112,7 @@ export fn removeKey(state: *State, id: *String) -> bool {
     return false
 }
 
-fn hashOf(secret: *String) -> String {
+export fn hashOf(secret: *String) -> String {
     local digest: [u8; 32] = [0; 32]
     sha256(secret.cstr(), secret.length(), &digest[0])
     return hexText(&digest[0], 32)
@@ -119,13 +120,13 @@ fn hashOf(secret: *String) -> String {
 
 fn sameHash(a: *String, b: *String) -> bool { return a.length() == b.length() && constantTimeEq(a.cstr(), b.cstr(), a.length()) }
 
-fn randomHex(n: usize) -> String {
+export fn randomHex(n: usize) -> String {
     local bytes = String(n, b'\0')
     randomBytes(bytes.cstr(), n)
     return hexText(bytes.cstr(), n)
 }
 
-fn hexText(data: *u8, n: usize) -> String {
+export fn hexText(data: *u8, n: usize) -> String {
     local out = String(n * 2, b'0')
     hexEncode(data, n, out.cstr())
     return out

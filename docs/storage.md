@@ -6,7 +6,7 @@ The store is a set of named objects, on a disk (one file each) or in a bucket (o
 |---|---|
 | `journal/<n>` | what came in at about the same time: the rows of each request as a small segment |
 | `segments/<time>-<random>` | the rows of one stream and one day, as an [xl-column](https://github.com/hasirciogluhq/xl-column) segment |
-| `catalog/<version>` | JSON with every segment, the first journal entry that still counts, and the API keys |
+| `catalog/<version>` | JSON with every segment, the first journal entry that still counts, the API keys, the dashboard users and their sessions |
 | `damaged/<n>` | copies of journal entries that could not be read |
 
 No object is ever changed. Numbers have 20 digits, so that names sort like them.
