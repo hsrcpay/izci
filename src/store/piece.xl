@@ -1,0 +1,207 @@
+// Rows that a query or a merge reads: a part in memory or a stored segment. The reader treats both alike.
+from "std" import String, Vec, Arc, Option, Result, arcOf, format, assert
+from "github.com/hasirciogluhq/xl-column" import Block, Blooms, ColumnError, Segment, Source, describe as describeColumn, openSegment
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "error" import StoreError, describe
+from "journal" import Part
+from "objects" import Objects
+from "state" import SegmentInfo
+
+/// A segment up to this size is read with one request. On S3 a request takes longer than the bytes it saves.
+const WHOLE_BYTES: u64 = 4194304
+/// Larger segments are read in windows of this size, for the same reason: the blocks of a column lie next to each other.
+const WINDOW_BYTES: u64 = 1048576
+/// Windows that are kept, about one for each column a query reads.
+const WINDOWS = 8
+
+struct Window { start: u64, data: String }
+
+/// What is known about the rows without reading them.
+export class Piece {
+    first: i64
+    last: i64
+    rows: u64
+    bytes: u64
+    name: String                // of the segment; "" for a part
+    part: Option<Arc<Part>>
+
+    fn init(self) { self.part = Option.None }
+}
+
+export fn pieceOfPart(part: *Arc<Part>) -> Piece {
+    local p = Piece()
+    p.first = part.get().first
+    p.last = part.get().last
+    p.rows = part.get().segment.rows() as u64
+    p.bytes = part.get().bytes.length() as u64
+    p.part = Option.Some(part.clone())
+    return p
+}
+
+export fn pieceOfSegment(info: *SegmentInfo) -> Piece {
+    local p = Piece()
+    p.first = info.first
+    p.last = info.last
+    p.rows = info.rows
+    p.bytes = info.bytes
+    p.name = info.name.clone()
+    return p
+}
+
+/// Bytes of a stored segment, from the store or, when it was read as a whole, from memory.
+class StoredSource {
+    objects: Objects
+    ctx: *FiberContext
+    name: String
+    whole: String
+    hasWhole: bool
+    part: Option<Arc<Part>>
+    size: u64                   // of the segment
+    windows: Vec<Window>
+    oldest: usize               // the window that is replaced next
+    bytesRead: u64              // what the store had to deliver
+}
+
+impl StoredSource {
+    fn fetch(self: *StoredSource, offset: u64, n: usize) -> Result<String, StoreError> {
+        self.bytesRead += n as u64
+        return self.objects.getRange(self.ctx, &self.name, offset, n)
+    }
+
+    /// Reads through the windows. A range that no window can hold is read alone.
+    fn readWindow(self: *StoredSource, offset: u64, n: usize, out: *String) -> Result<bool, StoreError> {
+        if offset > self.size || n as u64 > self.size - offset { return Result.Err(StoreError.Failed(format("only {} bytes", self.size))) }
+        for w in self.windows {
+            if offset >= w.start && offset + n as u64 <= w.start + w.data.length() as u64 {
+                out.append(w.data.asStr()[(offset - w.start) as usize..(offset - w.start) as usize + n])
+                return Result.Ok(true)
+            }
+        }
+        local start = offset / WINDOW_BYTES * WINDOW_BYTES
+        local end = start + WINDOW_BYTES
+        if offset + n as u64 > end { end = offset + n as u64 }
+        if end > self.size { end = self.size }
+        if n as u64 > WINDOW_BYTES || offset + n as u64 > end {
+            out.append(&self.fetch(offset, n)?)
+            return Result.Ok(true)
+        }
+        local w = Window { start: start, data: self.fetch(start, (end - start) as usize)? }
+        out.append(w.data.asStr()[(offset - start) as usize..(offset - start) as usize + n])
+        if self.windows.length() < WINDOWS { self.windows.push(w) } else {
+            self.windows.set(self.oldest, w)
+            self.oldest = (self.oldest + 1) % WINDOWS
+        }
+        return Result.Ok(true)
+    }
+}
+
+impl Source for StoredSource {
+    fn read(self, offset: u64, n: usize, out: *String) -> Result<bool, String> {
+        switch self.part {
+            case Option.Some(p) { return copyRange(&p.get().bytes, offset, n, out) }
+            case Option.None { }
+        }
+        if self.hasWhole { return copyRange(&self.whole, offset, n, out) }
+        switch self.readWindow(offset, n, out) {
+            case Result.Ok(_) { return Result.Ok(true) }
+            case Result.Err(e) { return Result.Err(describe(&e)) }
+        }
+    }
+}
+
+fn copyRange(data: *String, offset: u64, n: usize, out: *String) -> Result<bool, String> {
+    local size = data.length() as u64
+    if offset > size || n as u64 > size - offset { return Result.Err(format("only {} bytes", size)) }
+    out.append(data.asStr()[offset as usize..offset as usize + n])
+    return Result.Ok(true)
+}
+
+/// An open piece. It belongs to the fiber that opened it.
+export class PieceReader {
+    source: StoredSource
+    footer: Option<Arc<Segment>>        // of a stored segment
+
+    fn segment(self) -> *Segment {
+        switch self.footer { case Option.Some(s) { return s.get() } case Option.None { } }
+        switch self.source.part { case Option.Some(p) { return &p.get().segment } case Option.None { return nil } }
+    }
+
+    /// The values of one column in one group.
+    fn block(self, column: usize, group: usize) -> Result<Block, StoreError> {
+        switch self.segment().readBlocks(self.source, column, group, 1) {
+            case Result.Ok(blocks) { return Result.Ok(blocks.pop()) }
+            case Result.Err(e) { return Result.Err(self.failure(&e)) }
+        }
+    }
+
+    /// The bloom filters of a column; `None` when it has none, and for a part, which is read faster than its filters are.
+    fn blooms(self, column: usize) -> Result<Option<Blooms>, StoreError> {
+        if self.source.part.isSome() { return Result.Ok(Option.None) }
+        switch self.segment().readBlooms(self.source, column) {
+            case Result.Ok(blooms) { return Result.Ok(blooms) }
+            case Result.Err(e) { return Result.Err(self.failure(&e)) }
+        }
+    }
+
+    fn failure(self, e: *ColumnError) -> StoreError { return StoreError.Failed(format("segment {}: {}", &self.source.name, &describeColumn(e))) }
+
+    fn bytesRead(self) -> u64 { return self.source.bytesRead }
+}
+
+/// Opens a piece. `footer` is that of the segment when it is known from before. With `whole` everything is read now.
+export fn openPiece(ctx: *FiberContext, objects: Objects, piece: *Piece, footer: Option<Arc<Segment>>, whole: bool) -> Result<PieceReader, StoreError> {
+    local r = PieceReader()
+    r.footer = Option.None
+    r.source.objects = objects
+    r.source.ctx = ctx
+    r.source.name = format("segments/{}", &piece.name)
+    r.source.part = Option.None
+    r.source.size = piece.bytes
+    switch piece.part {
+        case Option.Some(p) {
+            r.source.part = Option.Some(p.clone())
+            return Result.Ok(r)
+        }
+        case Option.None { }
+    }
+    if whole || piece.bytes <= WHOLE_BYTES {
+        r.source.whole = objects.get(ctx, &r.source.name)?
+        r.source.hasWhole = true
+        r.source.bytesRead = piece.bytes
+    }
+    if footer.isSome() {
+        r.footer = footer
+        return Result.Ok(r)
+    }
+    switch openSegment(r.source, piece.bytes) {
+        case Result.Ok(segment) { r.footer = Option.Some(arcOf(segment)) }
+        case Result.Err(e) { return Result.Err(r.failure(&e)) }
+    }
+    return Result.Ok(r)
+}
+
+#if test
+from "fake" import Fake
+
+@test fn windowsGiveTheBytesOfTheObject() {
+    local fake = Fake()
+    local data = String()
+    for i in 0..3000000 { data.push((i * 7 % 251) as u8) }
+    fake.put(nil, &String("segments/x"), &data).unwrap()
+    local s = StoredSource()
+    local objects: Objects = fake
+    s.objects = objects
+    s.name = String("segments/x")
+    s.size = 3000000
+    local places: [usize; 9] = [0, 100, 1048570, 2999990, 5, 1048576, 2097140, 500000, 1200000]
+    for at in places {
+        for n in [1 as usize, 10, 900000] {
+            if *at + *n > 3000000 { continue }
+            local out = String()
+            s.readWindow(*at as u64, *n, &out).unwrap()
+            assert!(out.asStr() == data.asStr()[*at..*at + *n])
+        }
+    }
+    assert!(s.windows.length() <= WINDOWS && s.readWindow(2999999, 2, &String()).isErr())
+}
+#endif

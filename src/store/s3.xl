@@ -1,0 +1,100 @@
+// Objects in a bucket. Several processes may use the same one: see the journal and the catalog in store.xl.
+from "std" import String, Vec, Mutex, Result, format, mutexLock, mutexUnlock
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-s3" import Bucket, Credentials, S3Error, describe
+from "error" import StoreError, mapped
+from "objects" import Objects
+
+/// How long one attempt of a request may take. The senders of logs wait for the first answers of a write.
+const ATTEMPT_MS = 15000
+
+export struct S3Settings {
+    endpoint: String
+    region: String
+    bucket: String
+    prefix: String          // of every name; "" or with a "/" at its end
+    accessKey: String
+    secretKey: String
+    pathStyle: bool
+}
+
+export class S3 {
+    settings: *S3Settings       // of the caller; they outlive it
+    lock: Mutex
+    // A `Bucket` belongs to the thread of its context, so each context gets its own. They live as long as the program.
+    contexts: Vec<*FiberContext>
+    buckets: Vec<*Bucket>
+
+    fn init(self, settings: *S3Settings) {
+        self.settings = settings
+        self.contexts = Vec<*FiberContext>()
+        self.buckets = Vec<*Bucket>()
+    }
+
+    fn bucketOf(self, ctx: *FiberContext) -> *Bucket {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        for c, i in self.contexts { if *c == ctx { return *self.buckets.get(i) } }
+        local s = self.settings
+        local keys = Credentials(s.accessKey.clone(), s.secretKey.clone())
+        local made = new Bucket(ctx, &s.endpoint, s.region.clone(), &s.bucket, keys, s.pathStyle)
+        made.client.timeoutMs = ATTEMPT_MS
+        made.attempts = 4
+        self.contexts.push(ctx)
+        self.buckets.push(made)
+        return made
+    }
+
+    fn key(self, name: *String) -> String { return format("{}{}", &self.settings.prefix, name) }
+}
+
+fn errorOf(e: *S3Error) -> StoreError {
+    switch *e {
+        case S3Error.NotFound { return StoreError.NotFound }
+        case S3Error.Precondition { return StoreError.Exists }
+        case S3Error.Denied, S3Error.Unreachable, S3Error.Refused, S3Error.Protocol { return StoreError.Failed(format("S3: {}", &describe(e))) }
+    }
+}
+
+fn done(etag: Result<String, S3Error>) -> Result<bool, StoreError> {
+    mapped(etag, errorOf)?
+    return Result.Ok(true)
+}
+
+impl Objects for S3 {
+    fn put(self, ctx: *FiberContext, name: *String, data: *String) -> Result<bool, StoreError> {
+        return done(self.bucketOf(ctx).put(&self.key(name), data))
+    }
+
+    fn create(self, ctx: *FiberContext, name: *String, data: *String) -> Result<bool, StoreError> {
+        return done(self.bucketOf(ctx).putIfAbsent(&self.key(name), data))
+    }
+
+    fn get(self, ctx: *FiberContext, name: *String) -> Result<String, StoreError> {
+        return mapped(self.bucketOf(ctx).get(&self.key(name)), errorOf)
+    }
+
+    fn getRange(self, ctx: *FiberContext, name: *String, offset: u64, n: usize) -> Result<String, StoreError> {
+        local part = mapped(self.bucketOf(ctx).getRange(&self.key(name), offset, n), errorOf)?
+        if part.length() != n { return Result.Err(StoreError.Failed(format("S3: {} bytes instead of {}", part.length(), n))) }
+        return Result.Ok(part)
+    }
+
+    fn list(self, ctx: *FiberContext, folder: str, after: *String) -> Result<Vec<String>, StoreError> {
+        local prefix = self.key(&format("{}/", folder))
+        local last = after.length() > 0 ? format("{}{}", &prefix, after) : String()
+        local out = Vec<String>()
+        while true {
+            local page = mapped(self.bucketOf(ctx).listPage(&prefix, &last, 1000), errorOf)?
+            for o in page.objects { out.push(o.key.slice(prefix.length(), o.key.length() - prefix.length())) }
+            if !page.more || page.objects.isEmpty() { return Result.Ok(out) }
+            last = page.objects.last().key.clone()
+        }
+    }
+
+    fn delete(self, ctx: *FiberContext, name: *String) -> Result<bool, StoreError> {
+        return mapped(self.bucketOf(ctx).delete(&self.key(name)), errorOf)
+    }
+
+    fn isShared(self) -> bool { return true }
+}

@@ -1,0 +1,32 @@
+// The HTTP API: which path goes to which handler. docs/api.md describes it.
+from "github.com/hasirciogluhq/xl-web" import Decompress, Next, Problem, Request, Response, Router, compress, problem, recover, secureHeaders, text
+from "std" import Result
+from "app" import App, failures
+from "ingest" import postOtlp, postRecords
+from "keys" import deleteKey, getKeys, postKey
+from "query" import getStreams, getTail, postQuery
+
+export { App } from "app"
+
+/// Adds the layers and the routes. `maxBody` bounds a request body after it is unpacked. `app` outlives the router.
+export fn addRoutes(router: *Router, app: *App, maxBody: usize) {
+    router.use(move |req: *Request, next: *Next| failures(app, req, next))
+    router.use(recover)
+    router.use(secureHeaders)
+    router.use(compress)
+    router.use(Decompress(maxBody))
+
+    router.post("/api/v1/ingest", move |req: *Request| postRecords(app, req))
+    router.post("/v1/logs", move |req: *Request| postOtlp(app, req))
+    router.post("/api/v1/query", move |req: *Request| postQuery(app, req))
+    router.get("/api/v1/streams", move |req: *Request| getStreams(app, req))
+    router.get("/api/v1/tail", move |req: *Request| getTail(app, req))
+    router.get("/api/v1/keys", move |req: *Request| getKeys(app, req))
+    router.post("/api/v1/keys", move |req: *Request| postKey(app, req))
+    router.delete("/api/v1/keys/:id", move |req: *Request| deleteKey(app, req))
+    router.get("/health", |req: *Request| "ok\n")
+    router.get("/ready", move |req: *Request| -> Result<Response, Problem> {
+        if app.store.isHealthy() { return Result.Ok(text("ok\n")) }
+        return Result.Err(problem(503, "the journal cannot be written"))
+    })
+}

@@ -1,0 +1,84 @@
+# xlang.lock: written by `xl pkg`; do not edit.
+
+[[package]]
+name = "github.com/hasirciogluhq/xl-cmd"
+version = "v0.1.2"
+commit = "48a37df439618fbc93262d32bd47956161ee94ea"
+source = "https://github.com/hasirciogluhq/xl-cmd.git"
+
+[[package]]
+name = "github.com/hasirciogluhq/xl-color"
+version = "v0.1.3"
+commit = "bc04e6b2adf181377f7877e7245b0d88009c7415"
+source = "https://github.com/hasirciogluhq/xl-color.git"
+indirect = true
+
+[[package]]
+name = "github.com/hasirciogluhq/xl-column"
+version = "v0.1.0"
+commit = "5e6eb322bebde2b37830d9d828fb5f21086b3aa1"
+source = "https://github.com/hasirciogluhq/xl-column.git"
+
+[[package]]
+name = "github.com/hasirciogluhq/xl-disk"
+version = "v0.1.0"
+commit = "7544a5e134e7a5d6b57dd3f261b44100304c3a8f"
+source = "https://github.com/hasirciogluhq/xl-disk.git"
+
+[[package]]
+name = "github.com/hasirciogluhq/xl-fetch"
+version = "v0.1.0"
+commit = "d67494da1fbf65bf97d320d16959a32ca71c4baf"
+source = "https://github.com/hasirciogluhq/xl-fetch.git"
+indirect = true
+
+[[package]]
+name = "github.com/hasirciogluhq/xl-fiber"
+version = "v0.4.0"
+commit = "81865dc0d8bff17547bbbf47f16a95e3489c8b4f"
+source = "https://github.com/hasirciogluhq/xl-fiber.git"
+
+[[package]]
+name = "github.com/hasirciogluhq/xl-log"
+version = "v0.1.0"
+commit = "568aae0e92d4ef511a828d9d68dc7ad4e8d75554"
+source = "https://github.com/hasirciogluhq/xl-log.git"
+
+[[package]]
+name = "github.com/hasirciogluhq/xl-otlp"
+version = "v0.1.0"
+commit = "ee0d07d2515dfb5ccacbf6738b0b880c4a2f8dbf"
+source = "https://github.com/hasirciogluhq/xl-otlp.git"
+
+[[package]]
+name = "github.com/hasirciogluhq/xl-proto"
+version = "v0.1.0"
+commit = "b07bd88db374448c0c17fe028c998ffd5ee22c3a"
+source = "https://github.com/hasirciogluhq/xl-proto.git"
+indirect = true
+
+[[package]]
+name = "github.com/hasirciogluhq/xl-s3"
+version = "v0.1.0"
+commit = "d097539c86ab10763a1bef41ca009a7d99328199"
+source = "https://github.com/hasirciogluhq/xl-s3.git"
+
+[[package]]
+name = "github.com/hasirciogluhq/xl-signal"
+version = "v0.1.0"
+commit = "2efedda30058368c1c7ee123c07549ded31f32a0"
+source = "https://github.com/hasirciogluhq/xl-signal.git"
+indirect = true
+
+[[package]]
+name = "github.com/hasirciogluhq/xl-ulak"
+version = "v0.1.0"
+commit = "7132515d2dd7c9acc0479f5674f934a5f4d38884"
+source = "https://github.com/hasirciogluhq/xl-ulak.git"
+indirect = true
+
+[[package]]
+name = "github.com/hasirciogluhq/xl-web"
+version = "v0.4.0"
+commit = "2bbb6128c0c7d2904896b71a927ffd5353bbde87"
+source = "https://github.com/hasirciogluhq/xl-web.git"

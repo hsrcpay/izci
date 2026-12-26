@@ -1,0 +1,72 @@
+// What every handler shares: the store, the settings, and the check of who is asking.
+from "std" import String, Vec, Option, Result, format, sysClockNanos
+from "github.com/hasirciogluhq/xl-log" import Logger, error, field
+from "github.com/hasirciogluhq/xl-web" import Next, Problem, Request, Response, bytes, problem
+from "../auth/keys" import Admin, Grant, Scope, grantOf, scopeName, splitToken
+from "../ingest/intake" import Rules
+from "../store/index" import Store, StoreError, describe
+
+/// It outlives the server, and handlers on every thread read it.
+export class App {
+    store: *Store
+    log: *Logger
+    rules: *Rules
+    admin: Admin
+    queryTimeoutMs: i64
+}
+
+impl App {
+    /// The grant of the request, or 401 without a valid key and 403 when the key is for other things.
+    fn authorize(self: *App, req: *Request, scope: Scope) -> Result<Grant, Problem> {
+        local given = credentials(req)
+        if given.isNone() { return Result.Err(problem(401, "send an API key: `Authorization: Bearer <id>.<secret>`, or as Basic")) }
+        local (id, secret) = given.unwrap()
+        local state = self.store.state()
+        switch grantOf(&self.admin, &state.get().keys, &id, &secret) {
+            case Option.None { return Result.Err(problem(401, "the API key is not valid")) }
+            case Option.Some(grant) {
+                if !grant.allows(scope) { return Result.Err(problem(403, format("the API key does not have the scope `{}`", scopeName(scope)))) }
+                return Result.Ok(grant)
+            }
+        }
+    }
+}
+
+/// The id and the secret that came with the request.
+fn credentials(req: *Request) -> Option<(String, String)> {
+    local basic = req.basic()
+    if basic.isSome() { return basic }
+    switch req.bearer() {
+        case Option.Some(token) { return splitToken(&token) }
+        case Option.None { return Option.None }
+    }
+}
+
+export fn checkStream(grant: *Grant, stream: *String) -> Result<bool, Problem> {
+    if grant.mayUse(stream) { return Result.Ok(true) }
+    return Result.Err(problem(403, "the API key is not for this stream"))
+}
+
+/// JSON that is ready, as an answer.
+export fn jsonText(status: i32, body: String) -> Response { return bytes(status, "application/json", body) }
+
+/// The answer when the store refuses. The reason is in the log; what the client can do is try again.
+export fn storeProblem(e: *StoreError) -> Problem {
+    switch *e {
+        case StoreError.Full { return problem(503, "too much data is waiting to be stored; try again later") }
+        case StoreError.NotFound, StoreError.Exists, StoreError.Failed { return problem(503, "the store does not work at the moment; try again later") }
+    }
+}
+
+/// A layer that logs the requests that failed because of the server.
+export fn failures(app: *App, req: *Request, next: *Next) -> Response {
+    local started = sysClockNanos()
+    local r = next.run(req)
+    if r.status == 503 { r.headers.set("Retry-After", "5") }
+    if r.status == 401 { r.headers.set("WWW-Authenticate", "Bearer, Basic realm=\"api\"") }
+    if r.status >= 500 {
+        error(app.log, "a request failed", field("method", req.method()), field("path", req.path()), field("status", r.status),
+            field("ms", (sysClockNanos() - started) / 1000000))
+    }
+    return r
+}

@@ -1,0 +1,210 @@
+// Decides which rows of a group pass a filter, and before that which groups need not be read for it.
+from "std" import String, Vec, Option, Result, compare, format, assert
+from "github.com/hasirciogluhq/xl-column" import Block, Blooms, ColumnType, Value
+from "../store/index" import PieceReader, StoreError
+from "query" import Filter, Op, Operand
+from "rowgroup" import RowGroup, restValue
+
+/// A filter on one piece, with the bloom filters that were read for it.
+export class Matcher {
+    filter: *Filter
+    reader: *PieceReader
+    blooms: Option<Blooms>
+    bloomOf: Option<usize>      // the column of `blooms`
+
+    fn init(self, filter: *Filter, reader: *PieceReader) {
+        self.filter = filter
+        self.reader = reader
+        self.blooms = Option.None
+        self.bloomOf = Option.None
+    }
+
+    /// False when no row of the group can pass.
+    fn mayPass(self, g: *RowGroup) -> Result<bool, StoreError> {
+        if self.filter.negate || g.rest().isSome() { return Result.Ok(true) }
+        for column in g.columnsOf(&self.filter.field) {
+            if self.rangeMayMatch(g, *column) && self.bloomMayMatch(g, *column)? { return Result.Ok(true) }
+        }
+        return Result.Ok(false)
+    }
+
+    fn rangeMayMatch(self, g: *RowGroup, column: usize) -> bool {
+        local kind = g.segment.kind(column)
+        local none: Option<Value> = Option.None
+        for o in self.filter.operands {
+            local v = typed(o, kind)
+            // A comparison of a whole number with a fraction is left to the rows.
+            if v.isNone() && o.real.isSome() && kind != ColumnType.Bool { return true }
+            switch self.filter.op {
+                case Op.Equal { if v.isSome() && g.segment.mayMatch(column, g.index, &v, &v) { return true } }
+                case Op.Greater, Op.GreaterOrEqual { if v.isSome() && g.segment.mayMatch(column, g.index, &v, &none) { return true } }
+                case Op.Less, Op.LessOrEqual { if v.isSome() && g.segment.mayMatch(column, g.index, &none, &v) { return true } }
+                case Op.Contains, Op.Exists { return true }
+            }
+        }
+        return self.filter.op == Op.Exists
+    }
+
+    fn bloomMayMatch(self, g: *RowGroup, column: usize) -> Result<bool, StoreError> {
+        if self.filter.op != Op.Equal || g.segment.kind(column) != ColumnType.Text { return Result.Ok(true) }
+        if self.bloomOf.isNone() || self.bloomOf.unwrap() != column {
+            self.blooms = self.reader.blooms(column)?
+            self.bloomOf = Option.Some(column)
+        }
+        switch self.blooms {
+            case Option.Some(b) {
+                for o in self.filter.operands { if b.mayContain(g.index, &o.text) { return Result.Ok(true) } }
+                return Result.Ok(false)
+            }
+            case Option.None { return Result.Ok(true) }
+        }
+    }
+
+    /// Clears `mask` for the rows that do not pass; false when none is left.
+    fn narrow(self, g: *RowGroup, mask: *Vec<bool>) -> Result<bool, StoreError> {
+        local hit = Vec<bool>()
+        hit.reserve(g.rows)
+        for i in 0..g.rows { hit.push(false) }
+        for column in g.columnsOf(&self.filter.field) { markColumn(self.filter, g.segment.kind(*column), g.block(*column)?, &hit) }
+        switch g.rest() {
+            case Option.Some(column) {
+                local block = g.block(column)?
+                for i in 0..g.rows {
+                    if !*mask.get(i) || block.isNull(i) { continue }
+                    switch restValue(block.textAt(i), &self.filter.field) {
+                        case Option.Some(v) { if passes(self.filter, &v) { hit.set(i, true) } }
+                        case Option.None { }
+                    }
+                }
+            }
+            case Option.None { }
+        }
+        local any = false
+        for h, i in hit {
+            if !*mask.get(i) { continue }
+            if *h != self.filter.negate { any = true } else { mask.set(i, false) }
+        }
+        return Result.Ok(any)
+    }
+}
+
+/// The operand as a value of a column of `kind`; `None` when it cannot be equal to any.
+fn typed(o: *Operand, kind: ColumnType) -> Option<Value> {
+    switch kind {
+        case ColumnType.Text { return Option.Some(Value.Text(o.text.clone())) }
+        case ColumnType.Int { switch o.whole { case Option.Some(n) { return Option.Some(Value.Int(n)) } case Option.None { return Option.None } } }
+        case ColumnType.Float { switch o.real { case Option.Some(x) { return Option.Some(Value.Float(x)) } case Option.None { return Option.None } } }
+        case ColumnType.Bool { switch o.truth { case Option.Some(b) { return Option.Some(Value.Bool(b)) } case Option.None { return Option.None } } }
+    }
+}
+
+fn markColumn(f: *Filter, kind: ColumnType, block: *Block, hit: *Vec<bool>) {
+    switch kind {
+        case ColumnType.Text {
+            local good = Vec<bool>()
+            for i in 0..block.entryCount() { good.push(textPasses(f, block.entry(i))) }
+            for i in 0..hit.length() {
+                switch block.entryOf(i) { case Option.Some(e) { if *good.get(e) { hit.set(i, true) } } case Option.None { } }
+            }
+        }
+        case ColumnType.Int { for i in 0..hit.length() { if !block.isNull(i) && intPasses(f, block.intAt(i)) { hit.set(i, true) } } }
+        case ColumnType.Float { for i in 0..hit.length() { if !block.isNull(i) && floatPasses(f, block.floatAt(i)) { hit.set(i, true) } } }
+        case ColumnType.Bool { for i in 0..hit.length() { if !block.isNull(i) && boolPasses(f, block.boolAt(i)) { hit.set(i, true) } } }
+    }
+}
+
+fn passes(f: *Filter, v: *Value) -> bool {
+    switch *v {
+        case Value.Text(t) { return textPasses(f, t.asStr()) }
+        case Value.Int(n) { return intPasses(f, n) }
+        case Value.Float(x) { return floatPasses(f, x) }
+        case Value.Bool(b) { return boolPasses(f, b) }
+    }
+}
+
+fn textPasses(f: *Filter, text: str) -> bool {
+    if f.op == Op.Exists { return true }
+    for o in f.operands {
+        switch f.op {
+            case Op.Equal { if text == o.text.asStr() { return true } }
+            case Op.Contains { if containsFolded(text, o.lower.asStr()) { return true } }
+            case Op.Greater, Op.GreaterOrEqual, Op.Less, Op.LessOrEqual { if o.isText && orderPasses(f.op, compare(text, o.text.asStr())) { return true } }
+            case Op.Exists { }
+        }
+    }
+    return false
+}
+
+fn intPasses(f: *Filter, n: i64) -> bool {
+    if f.op == Op.Exists { return true }
+    for o in f.operands {
+        if f.op == Op.Contains {
+            if format("{}", n).contains(o.text.asStr()) { return true }
+            continue
+        }
+        switch o.whole {
+            case Option.Some(w) { if orderPasses(f.op, n < w ? -1 : n > w ? 1 : 0) { return true } }
+            case Option.None { switch o.real { case Option.Some(x) { if realPasses(f.op, n as f64, x) { return true } } case Option.None { } } }
+        }
+    }
+    return false
+}
+
+fn floatPasses(f: *Filter, x: f64) -> bool {
+    if f.op == Op.Exists { return true }
+    for o in f.operands {
+        if f.op == Op.Contains {
+            if format("{}", x).contains(o.text.asStr()) { return true }
+            continue
+        }
+        switch o.real { case Option.Some(y) { if realPasses(f.op, x, y) { return true } } case Option.None { } }
+    }
+    return false
+}
+
+fn boolPasses(f: *Filter, b: bool) -> bool {
+    if f.op == Op.Exists { return true }
+    for o in f.operands {
+        if f.op == Op.Contains && (b ? "true" : "false") == o.lower.asStr() { return true }
+        if f.op == Op.Equal && o.truth.isSome() && o.truth.unwrap() == b { return true }
+    }
+    return false
+}
+
+/// Nothing passes for NaN.
+fn realPasses(op: Op, x: f64, y: f64) -> bool {
+    if x != x || y != y { return false }
+    return orderPasses(op, x < y ? -1 : x > y ? 1 : 0)
+}
+
+fn orderPasses(op: Op, order: i32) -> bool {
+    switch op {
+        case Op.Equal { return order == 0 }
+        case Op.Greater { return order > 0 }
+        case Op.GreaterOrEqual { return order >= 0 }
+        case Op.Less { return order < 0 }
+        case Op.LessOrEqual { return order <= 0 }
+        case Op.Contains, Op.Exists { return false }
+    }
+}
+
+/// Whether `lower` is in `text`, without regard to the case of ASCII letters. `lower` has none in upper case.
+fn containsFolded(text: str, lower: str) -> bool {
+    if lower.len == 0 { return true }
+    if lower.len > text.len { return false }
+    local first = lower[0]
+    for at in 0..text.len - lower.len + 1 {
+        if fold(text[at]) != first { continue }
+        local n: usize = 1
+        while n < lower.len && fold(text[at + n]) == lower[n] { n++ }
+        if n == lower.len { return true }
+    }
+    return false
+}
+
+fn fold(c: u8) -> u8 { return c >= b'A' && c <= b'Z' ? c + 32 : c }
+
+@test fn containsIgnoresCase() {
+    assert!(containsFolded("Payment FAILED", "failed") && containsFolded("aab", "ab") && containsFolded("x", ""))
+    assert!(!containsFolded("fail", "failed") && !containsFolded("", "a") && !containsFolded("aXa", "aa"))
+}

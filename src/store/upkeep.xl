@@ -1,0 +1,402 @@
+// Work in the background: moves the journal into segments, merges small segments, and removes what is old or no longer used.
+//
+// Nothing is changed in place. New segments are stored first, then one new version of the catalog replaces the old ones by them. A crash
+// in between leaves segments that no catalog names; `sweep` finds them.
+from "std" import String, Vec, Option, Result, format
+from "std/str/num" import toI64
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-log" import Logger, debug, error, field, info, warn
+from "../row/time" import DAY, SECOND, dayOf
+from "catalog" import Catalog
+from "error" import StoreError, describe
+from "facts" import Facts, Recent
+from "merge" import Merged, SEGMENT_BYTES, merge
+from "objects" import Objects
+from "piece" import Piece, pieceOfPart, pieceOfSegment
+from "state" import Retired, RetiredEntries, SegmentInfo, State, numberName, randomName
+
+/// The journal moves into segments when it holds this much, this many parts, or something this old.
+const JOURNAL_BYTES: usize = 16777216
+const JOURNAL_PARTS: usize = 2000
+const JOURNAL_NANOS: i64 = 300 * SECOND
+/// So many segments of one day and about one size become one.
+const MERGE_COUNT: usize = 10
+/// How long a replaced object stays. Queries that started before must be able to finish, and with a shared store another process must
+/// have seen the new catalog.
+const GRACE_OWN: i64 = 120 * SECOND
+const GRACE_SHARED: i64 = 3600 * SECOND
+/// Versions of the catalog alone are no reason for a new version, until there are many.
+const MANY_VERSIONS: usize = 100
+/// How long merging rests after a failure, so that a damaged segment is not read again and again.
+const MERGE_REST: i64 = 600 * SECOND
+const REFRESH_NANOS: i64 = 60 * SECOND
+const SWEEP_NANOS: i64 = 21600 * SECOND
+/// A segment without a catalog may be one that another process is about to name.
+const ORPHAN_NANOS: i64 = 10800 * SECOND
+
+export class Upkeep {
+    objects: Objects
+    facts: *Facts
+    catalog: *Catalog
+    log: *Logger
+    retentionDays: i64          // 0 keeps everything
+    now: fn() -> i64
+    refreshedAt: i64
+    sweptAt: i64
+    mergeFrom: i64              // no merging before
+
+    fn init(self, objects: Objects, facts: *Facts, catalog: *Catalog, log: *Logger, retentionDays: i64, now: fn() -> i64) {
+        self.objects = objects
+        self.facts = facts
+        self.catalog = catalog
+        self.log = log
+        self.retentionDays = retentionDays
+        self.now = now
+        self.refreshedAt = now()
+        self.sweptAt = 0
+        self.mergeFrom = 0
+    }
+
+    /// Does what is due. A failure is logged; the next call tries again.
+    fn tick(self, ctx: *FiberContext) {
+        self.report("refresh", self.refresh(ctx))
+        self.report("segments", self.moveJournal(ctx, false))
+        if self.now() >= self.mergeFrom {
+            local merged = self.mergeSegments(ctx)
+            if merged.isErr() { self.mergeFrom = self.now() + MERGE_REST }
+            self.report("merge", merged)
+        }
+        self.report("retention", self.dropOld(ctx))
+        self.report("cleanup", self.clean(ctx))
+        self.report("sweep", self.sweep(ctx))
+    }
+
+    fn report(self, step: str, result: Result<bool, StoreError>) {
+        switch result {
+            case Result.Ok(done) { }
+            case Result.Err(e) { error(self.log, "upkeep failed", field("step", step), field("error", &describe(&e))) }
+        }
+    }
+
+    fn refresh(self, ctx: *FiberContext) -> Result<bool, StoreError> {
+        if !self.objects.isShared() || self.now() - self.refreshedAt < REFRESH_NANOS { return Result.Ok(false) }
+        self.refreshedAt = self.now()
+        return self.catalog.refresh(ctx)
+    }
+
+    /// Writes the rows of the journal as segments when it is time for it, or with `force` in any case.
+    fn moveJournal(self, ctx: *FiberContext, force: bool) -> Result<bool, StoreError> {
+        local recents = self.facts.recents()
+        if recents.isEmpty() || !force && !self.isDue(&recents) { return Result.Ok(false) }
+        local start = self.facts.state().get().journalFrom
+        local end = recents.last().entry + 1
+        local made = Vec<SegmentInfo>()
+        for stream in streamsOf(&recents) {
+            local pieces = Vec<Piece>()
+            for r in recents { if r.part.get().stream.equals(stream) { pieces.push(pieceOfPart(&r.part)) } }
+            self.write(ctx, stream, &pieces, &made)?
+        }
+        local (out, now) = (&made, self.now())
+        local done = self.catalog.commit(ctx, |next: *State| -> bool {
+            if next.journalFrom != start { return false }           // another process moved these entries
+            for s in *out { next.segments.push(copyInfo(s)) }
+            next.journalFrom = end
+            local gone = RetiredEntries()
+            gone.first = start
+            gone.end = end
+            gone.at = now
+            next.retiredEntries.push(gone)
+            return true
+        })?
+        if done { info(self.log, "journal moved into segments", field("entries", end - start), field("segments", made.length())) }
+        else { self.discard(ctx, &made) }
+        return Result.Ok(done)
+    }
+
+    fn isDue(self, recents: *Vec<Recent>) -> bool {
+        if recents.length() >= JOURNAL_PARTS || self.now() - recents.first().at >= JOURNAL_NANOS { return true }
+        local bytes: usize = 0
+        for r in *recents { bytes += r.part.get().bytes.length() }
+        return bytes >= JOURNAL_BYTES
+    }
+
+    /// Merges `pieces` into new segments and adds them to `made`.
+    fn write(self, ctx: *FiberContext, stream: *String, pieces: *Vec<Piece>, made: *Vec<SegmentInfo>) -> Result<bool, StoreError> {
+        local (objects, now) = (self.objects, self.now())
+        return merge(ctx, objects, pieces, SEGMENT_BYTES, |m: *Merged| -> Result<bool, StoreError> {
+            local s = SegmentInfo()
+            s.name = format("{:013}-{}", now / 1000000, &randomName())
+            s.stream = stream.clone()
+            s.first = m.first
+            s.last = m.last
+            s.rows = m.rows
+            s.bytes = m.bytes.length() as u64
+            objects.put(ctx, &format("segments/{}", &s.name), &m.bytes)?
+            made.push(s)
+            return Result.Ok(true)
+        })
+    }
+
+    /// Removes segments that were stored but never got into a catalog.
+    fn discard(self, ctx: *FiberContext, made: *Vec<SegmentInfo>) {
+        for s in *made { self.report("discard", self.objects.delete(ctx, &format("segments/{}", &s.name))) }
+    }
+
+    /// Merges segments as long as there are `MERGE_COUNT` of a kind.
+    fn mergeSegments(self, ctx: *FiberContext) -> Result<bool, StoreError> {
+        local any = false
+        while !ctxCancelled(ctx) {
+            local state = self.facts.state()
+            local group = mergeable(&state.get().segments)
+            if group.isEmpty() { break }
+            local pieces = Vec<Piece>()
+            for s in group { pieces.push(pieceOfSegment(s)) }
+            local made = Vec<SegmentInfo>()
+            self.write(ctx, &group.get(0).stream, &pieces, &made)?
+            if !self.replace(ctx, &group, &made)? {
+                self.discard(ctx, &made)
+                break
+            }
+            debug(self.log, "segments merged", field("stream", &group.get(0).stream), field("from", group.length()), field("to", made.length()))
+            any = true
+        }
+        return Result.Ok(any)
+    }
+
+    /// Puts `made` in the place of `old`; false when a part of `old` is not there any more.
+    fn replace(self, ctx: *FiberContext, old: *Vec<SegmentInfo>, made: *Vec<SegmentInfo>) -> Result<bool, StoreError> {
+        local now = self.now()
+        return self.catalog.commit(ctx, |next: *State| -> bool {
+            local before = next.segments.length()
+            next.segments.retain(|s: *SegmentInfo| !holds(old, &s.name))
+            if before - next.segments.length() != old.length() { return false }
+            for s in *made { next.segments.push(copyInfo(s)) }
+            for s in *old {
+                local gone = Retired()
+                gone.name = format("segments/{}", &s.name)
+                gone.at = now
+                next.retired.push(gone)
+            }
+            return true
+        })
+    }
+
+    /// Lets go of segments whose newest row is older than the retention.
+    fn dropOld(self, ctx: *FiberContext) -> Result<bool, StoreError> {
+        if self.retentionDays <= 0 { return Result.Ok(false) }
+        local oldest = self.now() - self.retentionDays * DAY
+        local old = Vec<SegmentInfo>()
+        for s in self.facts.state().get().segments { if s.last < oldest { old.push(copyInfo(s)) } }
+        if old.isEmpty() { return Result.Ok(false) }
+        local none = Vec<SegmentInfo>()
+        local done = self.replace(ctx, &old, &none)?
+        if done { info(self.log, "old segments dropped", field("segments", old.length()), field("days", self.retentionDays)) }
+        return Result.Ok(done)
+    }
+
+    /// Removes retired objects whose time has come. They go first and the note in the catalog after them, so a crash forgets none.
+    fn clean(self, ctx: *FiberContext) -> Result<bool, StoreError> {
+        local before = self.now() - (self.objects.isShared() ? GRACE_SHARED : GRACE_OWN)
+        local state = self.facts.state()
+        local s = state.get()
+        local others: usize = 0
+        local versions: usize = 0
+        for r in s.retired { if r.at < before { if r.name.startsWith("catalog/") { versions++ } else { others++ } } }
+        for r in s.retiredEntries { if r.at < before { others++ } }
+        if others == 0 && versions < MANY_VERSIONS { return Result.Ok(false) }
+        for r in s.retired { if r.at < before { self.objects.delete(ctx, &r.name)? } }
+        for r in s.retiredEntries {
+            if r.at >= before { continue }
+            for n in r.first..r.end { self.objects.delete(ctx, &format("journal/{}", &numberName(n)))? }
+        }
+        return self.catalog.commit(ctx, |next: *State| -> bool {
+            next.retired.retain(|r: *Retired| r.at >= before)
+            next.retiredEntries.retain(|r: *RetiredEntries| r.at >= before)
+            return true
+        })
+    }
+
+    /// Removes segments that no catalog names and that are too old to be new ones.
+    fn sweep(self, ctx: *FiberContext) -> Result<bool, StoreError> {
+        if self.now() - self.sweptAt < SWEEP_NANOS { return Result.Ok(false) }
+        local names = self.objects.list(ctx, "segments", &String())?
+        self.catalog.refresh(ctx)?
+        local state = self.facts.state()
+        for name in names {
+            local made: i64 = 0
+            if name.length() < 14 || !toI64(&name.slice(0, 13), &made) || made * 1000000 > self.now() - ORPHAN_NANOS { continue }
+            if holds(&state.get().segments, name) || isRetired(state.get(), name) { continue }
+            warn(self.log, "a segment without a catalog is removed", field("segment", name))
+            self.objects.delete(ctx, &format("segments/{}", name))?
+        }
+        self.sweptAt = self.now()
+        return Result.Ok(true)
+    }
+}
+
+/// Tests have no context.
+fn ctxCancelled(ctx: *FiberContext) -> bool { return ctx != nil && ctx.cancelled() }
+
+fn isRetired(s: *State, name: *String) -> bool {
+    local whole = format("segments/{}", name)
+    for r in s.retired { if r.name.equals(&whole) { return true } }
+    return false
+}
+
+fn holds(all: *Vec<SegmentInfo>, name: *String) -> bool {
+    for s in *all { if s.name.equals(name) { return true } }
+    return false
+}
+
+fn copyInfo(s: *SegmentInfo) -> SegmentInfo {
+    local c = SegmentInfo()
+    c.name = s.name.clone()
+    c.stream = s.stream.clone()
+    c.first = s.first
+    c.last = s.last
+    c.rows = s.rows
+    c.bytes = s.bytes
+    return c
+}
+
+/// The streams of the parts, each once, in the order they come.
+fn streamsOf(recents: *Vec<Recent>) -> Vec<String> {
+    local out = Vec<String>()
+    for r in *recents { if !out.contains(&r.part.get().stream) { out.push(r.part.get().stream.clone()) } }
+    return out
+}
+
+/// The size class of a segment: each is eight times the one before. The last one is not merged any more.
+fn classOf(bytes: u64) -> i32 {
+    if bytes < 262144 { return 0 }
+    if bytes < 2097152 { return 1 }
+    if bytes < 16777216 { return 2 }
+    return 3
+}
+
+/// The first `MERGE_COUNT` segments of one stream, day and size class; none when there are fewer of every kind.
+fn mergeable(all: *Vec<SegmentInfo>) -> Vec<SegmentInfo> {
+    local out = Vec<SegmentInfo>()
+    for a, i in *all {
+        local size = classOf(a.bytes)
+        if size == 3 { continue }
+        out.clear()
+        for j in i..all.length() {
+            local b = all.get(j)
+            if classOf(b.bytes) == size && dayOf(b.first) == dayOf(a.first) && b.stream.equals(&a.stream) { out.push(copyInfo(b)) }
+            if out.length() == MERGE_COUNT { return out }
+        }
+    }
+    out.clear()
+    return out
+}
+
+#if test
+from "std" import Arc, arcOf, assert
+from "github.com/hasirciogluhq/xl-log" import Format, Level, Output
+from "../row/row" import rowAt
+from "../row/writer" import RowWriter
+from "fake" import Fake
+from "journal" import Part, partOf
+from "writer" import JournalWriter
+
+global time: i64 = 0
+fn clock() -> i64 { return time }
+
+/// A store without threads.
+class Bench {
+    fake: Fake
+    facts: Facts
+    catalog: Catalog
+    log: Logger
+    lines: String
+    writer: JournalWriter
+    upkeep: Upkeep
+
+    fn init(self, retentionDays: i64) {
+        time = 100 * DAY
+        self.fake = Fake()
+        self.facts = Facts()
+        self.log = Logger(Level.Error, Format.Json, Output.To(self.lines))
+        self.catalog = Catalog(self.fake, &self.facts, clock)
+        self.writer = JournalWriter(self.fake, &self.facts, &self.catalog, &self.log, 0, clock)
+        self.upkeep = Upkeep(self.fake, &self.facts, &self.catalog, &self.log, retentionDays, clock)
+    }
+
+    fn add(self, at: i64) {
+        local w = RowWriter(1)
+        w.add(&rowAt(at))
+        local parts = Vec<Arc<Part>>()
+        parts.push(arcOf(partOf(&String("s"), &w).unwrap()))
+        self.writer.store(nil, &parts).unwrap()
+    }
+
+    fn rows(self) -> u64 {
+        local n: u64 = 0
+        for s in self.facts.streams() { n += s.rows }
+        return n
+    }
+}
+
+@test fn theJournalMovesWhenItIsOld() {
+    local b = new Bench(0)
+    defer delete b
+    b.add(time)
+    b.add(time + 1)
+    b.upkeep.tick(nil)
+    assert!(b.fake.names("segments").isEmpty())
+    time += JOURNAL_NANOS
+    b.upkeep.tick(nil)
+    assert!(b.fake.names("segments").length() == 1 && b.facts.recents().isEmpty() && b.rows() == 2)
+    assert!(b.fake.names("journal").length() == 2)              // for readers of the old catalog
+    time += GRACE_OWN + 1
+    b.upkeep.tick(nil)
+    assert!(b.fake.names("journal").isEmpty() && b.rows() == 2)
+}
+
+@test fn manySmallSegmentsBecomeOne() {
+    local b = new Bench(0)
+    defer delete b
+    for i in 0 as i64..12 {
+        b.add(time + i)
+        b.upkeep.moveJournal(nil, true).unwrap()
+    }
+    b.upkeep.tick(nil)
+    assert!(b.facts.state().get().segments.length() == 3 && b.rows() == 12)
+    time += GRACE_OWN + 1
+    b.upkeep.tick(nil)
+    assert!(b.fake.names("segments").length() == 3)
+}
+
+@test fn oldRowsGoAway() {
+    local b = new Bench(7)
+    defer delete b
+    b.add(time - 8 * DAY)
+    b.add(time - 6 * DAY)
+    b.upkeep.moveJournal(nil, true).unwrap()
+    assert!(b.facts.state().get().segments.length() == 2)
+    b.upkeep.tick(nil)
+    assert!(b.rows() == 1)
+}
+
+@test fn onlyOldOrphansAreSwept() {
+    local b = new Bench(0)
+    defer delete b
+    b.add(time)
+    b.upkeep.moveJournal(nil, true).unwrap()
+    b.fake.put(nil, &format("segments/{:013}-old", (time - 2 * ORPHAN_NANOS) / 1000000), &String("x")).unwrap()
+    b.fake.put(nil, &format("segments/{:013}-new", time / 1000000), &String("x")).unwrap()
+    b.upkeep.tick(nil)
+    assert!(b.fake.names("segments").length() == 2 && b.rows() == 1)
+}
+
+@test fn aFailedCatalogLosesNothing() {
+    local b = new Bench(0)
+    defer delete b
+    b.add(time)
+    b.fake.failing = true
+    assert!(b.upkeep.moveJournal(nil, true).isErr() && b.rows() == 1 && b.facts.recents().length() == 1)
+    b.fake.failing = false
+    assert!(b.upkeep.moveJournal(nil, true).unwrap() && b.rows() == 1)
+}
+#endif

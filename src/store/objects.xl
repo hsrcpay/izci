@@ -1,0 +1,23 @@
+// What the store needs of the place its data lies in. A disk and a bucket both do it, and no other module knows which one it is.
+from "std" import String, Vec, Result
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "error" import StoreError
+
+/// Whole objects with names such as `journal/00000000000000000001`. Calls come from the fibers of several threads at once; `ctx` is the
+/// context the calling fiber runs on. An object is there as a whole or not at all, and it is durable when a write has returned.
+export interface Objects {
+    /// Writes an object, over an old one with the same name.
+    fn put(self, ctx: *FiberContext, name: *String, data: *String) -> Result<bool, StoreError>
+    /// Writes an object that must not be there, else `Exists`. Of several that try at once one succeeds, also when they are in different
+    /// processes.
+    fn create(self, ctx: *FiberContext, name: *String, data: *String) -> Result<bool, StoreError>
+    fn get(self, ctx: *FiberContext, name: *String) -> Result<String, StoreError>
+    /// Exactly `n` bytes from `offset` on.
+    fn getRange(self, ctx: *FiberContext, name: *String, offset: u64, n: usize) -> Result<String, StoreError>
+    /// The names in `folder` that come behind `after` ("" for all), without the folder, in their order.
+    fn list(self, ctx: *FiberContext, folder: str, after: *String) -> Result<Vec<String>, StoreError>
+    /// Removes an object; one that is not there is no failure.
+    fn delete(self, ctx: *FiberContext, name: *String) -> Result<bool, StoreError>
+    /// Whether another process can use the same data at the same time.
+    fn isShared(self) -> bool
+}

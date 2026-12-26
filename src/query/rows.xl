@@ -1,0 +1,115 @@
+// The newest (or oldest) rows that pass. While the pieces are read only the place of each is kept; the rows themselves are read at the
+// end, for the ones that are in the answer.
+from "std" import String, Vec, Option, Result, JsonWriter
+from "github.com/hasirciogluhq/xl-column" import Value
+from "../row/row" import TIME
+from "../row/time" import formatTime
+from "../row/writer" import REST, putJson
+from "../store/index" import StoreError
+from "rowgroup" import RowGroup
+from "sink" import Sink
+
+export struct Hit {
+    time: i64
+    piece: usize
+    group: usize
+    row: usize
+}
+
+export class RowSink {
+    hits: Vec<Hit>          // in order after `trim`
+    keep: usize
+    oldestFirst: bool
+
+    fn init(self, keep: usize, oldestFirst: bool) {
+        self.hits = Vec<Hit>()
+        self.keep = keep
+        self.oldestFirst = oldestFirst
+    }
+
+    /// Whether a row of this time could still be among the ones to keep.
+    fn reaches(self, time: i64) -> bool {
+        if self.hits.length() < self.keep { return true }
+        if self.keep == 0 { return false }
+        local worst = self.hits.last().time
+        return self.oldestFirst ? time <= worst : time >= worst
+    }
+
+    fn trim(self) {
+        self.hits.sortBy(self.oldestFirst ? olderFirst : newerFirst)
+        if self.hits.length() > self.keep { self.hits.truncate(self.keep) }
+    }
+}
+
+impl Sink for RowSink {
+    fn wants(self, first: i64, last: i64) -> bool { return self.reaches(self.oldestFirst ? first : last) }
+
+    fn take(self, g: *RowGroup, piece: usize, mask: *Vec<bool>) -> Result<bool, StoreError> {
+        local times = g.times()?.ints()
+        local found = Vec<Hit>()
+        for n in 0..g.rows {
+            // Rows are in the order of their times, so the first ones found from this end are the best.
+            local row = self.oldestFirst ? n : g.rows - 1 - n
+            if !*mask.get(row) { continue }
+            if found.length() == self.keep || !self.reaches(times[row]) { break }
+            found.push(Hit { time: times[row], piece: piece, group: g.index, row: row })
+        }
+        if found.isEmpty() { return Result.Ok(true) }
+        for h in found { self.hits.push(*h) }
+        self.trim()
+        return Result.Ok(true)
+    }
+}
+
+/// Rows of the same time stand in the order of their places, so that a query gives the same answer twice.
+fn olderFirst(a: *Hit, b: *Hit) -> i32 { return a.time != b.time ? (a.time < b.time ? -1 : 1) : byPlace(a, b) }
+
+fn newerFirst(a: *Hit, b: *Hit) -> i32 { return a.time != b.time ? (a.time > b.time ? -1 : 1) : -byPlace(a, b) }
+
+fn byPlace(a: *Hit, b: *Hit) -> i32 {
+    if a.piece != b.piece { return a.piece < b.piece ? -1 : 1 }
+    if a.group != b.group { return a.group < b.group ? -1 : 1 }
+    return a.row < b.row ? -1 : a.row > b.row ? 1 : 0
+}
+
+/// The rows of a group with these numbers, each as a JSON object. The time comes first, as text.
+export fn readRows(g: *RowGroup, rows: *Vec<usize>) -> Result<Vec<String>, StoreError> {
+    local times = g.times()?
+    local writers = Vec<JsonWriter>()
+    for row in *rows {
+        local w = JsonWriter()
+        w.beginObject()
+        w.key(TIME)
+        w.valueString(formatTime(times.intAt(*row)).asStr())
+        writers.push(w)
+    }
+    for column in 0..g.segment.columnCount() {
+        local name = g.segment.name(column)
+        if name.equals(TIME) || g.isEmpty(column) { continue }
+        local block = g.block(column)?
+        for row, i in *rows {
+            if block.isNull(*row) { continue }
+            local w = writers.get(i)
+            if name.equals(REST) {
+                local text = block.textAt(*row)
+                if text.len <= 2 { continue }
+                w.sep()
+                w.out.append(text[1..text.len - 1])
+                continue
+            }
+            switch block.value(*row) {
+                case Option.Some(v) {
+                    w.key(name.asStr())
+                    putJson(w, &v)
+                }
+                case Option.None { }
+            }
+        }
+    }
+    local out = Vec<String>()
+    for w in writers {
+        w.endObject()
+        out.push(w.out.clone())
+    }
+    return Result.Ok(out)
+}

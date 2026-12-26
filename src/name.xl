@@ -1,0 +1,6 @@
+// The name of the product. It stands here, in xlang.toml, in release-please-config.json and in the documents, nowhere else.
+
+export const NAME = "izci"
+/// What the environment variables of the settings start with.
+export const ENV_PREFIX = "IZCI_"
+export const VERSION = "0.0.0" // x-release-please-version

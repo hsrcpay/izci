@@ -1,0 +1,127 @@
+// The routes that read: queries, the list of streams, and the live tail.
+from "std" import String, Vec, Option, Result, JsonWriter, format, sysClockNanos
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-web" import BodyWriter, Problem, Request, Response, events, problem
+from "../auth/keys" import Scope
+from "../ingest/intake" import isStreamName
+from "../query/index" import Query, answer, parseFilters, parseQuery, rowsOf
+from "../row/time" import formatTime
+from "../store/index" import Piece, StoreError, pieceOfPart
+from "app" import App, checkStream, jsonText, storeProblem
+
+const TAIL_POLL_MS = 500
+/// Rows that one look of the tail sends at most.
+const TAIL_ROWS = 500
+/// A line goes out at least this often, so that proxies keep the connection.
+const TAIL_PING_NANOS = 15000000000
+
+/// `POST /api/v1/query`
+export fn postQuery(app: *App, req: *Request) -> Result<Response, Problem> {
+    local grant = app.authorize(req, Scope.Query)?
+    switch parseQuery(&String(req.body())) {
+        case Result.Err(why) { return Result.Err(problem(400, why)) }
+        case Result.Ok(q) {
+            checkStream(&grant, &q.stream)?
+            local result: Result<String, StoreError> = Result.Ok(String())
+            local (out, query, store) = (&result, &q, app.store)
+            local deadline = sysClockNanos() + app.queryTimeoutMs * 1000000
+            if !store.read(req.fiber(), |on: *FiberContext| { *out = answer(on, store, query, deadline) }) {
+                return Result.Err(problem(503, "too many queries are running; try again later"))
+            }
+            switch result {
+                case Result.Ok(body) { return Result.Ok(jsonText(200, body)) }
+                case Result.Err(e) { return Result.Err(storeProblem(&e)) }
+            }
+        }
+    }
+}
+
+/// `GET /api/v1/streams`
+export fn getStreams(app: *App, req: *Request) -> Result<Response, Problem> {
+    local grant = app.authorize(req, Scope.Query)?
+    local w = JsonWriter()
+    w.beginObject()
+    w.key("streams")
+    w.beginArray()
+    for s in app.store.streams() {
+        if !grant.mayUse(&s.name) { continue }
+        w.beginObject()
+        w.key("name")
+        w.valueString(s.name.asStr())
+        w.key("rows")
+        w.valueInt(s.rows as i64)
+        w.key("bytes")
+        w.valueInt(s.bytes as i64)
+        w.key("first")
+        w.valueString(formatTime(s.first).asStr())
+        w.key("last")
+        w.valueString(formatTime(s.last).asStr())
+        w.endObject()
+    }
+    w.endArray()
+    w.endObject()
+    return Result.Ok(jsonText(200, w.out.clone()))
+}
+
+/// `GET /api/v1/tail?stream=<name>&filters=<JSON>`: the rows as they come in, as server-sent events.
+export fn getTail(app: *App, req: *Request) -> Result<Response, Problem> {
+    local grant = app.authorize(req, Scope.Query)?
+    req.set("tail", Query())            // it lives as long as the request, and the answer is sent within that
+    local q = req.get<Query>("tail").unwrap()
+    q.stream = req.query("stream").unwrapOr(String())
+    if !isStreamName(&q.stream) { return Result.Err(problem(400, "stream: must name a stream")) }
+    checkStream(&grant, &q.stream)?
+    switch parseFilters(&req.query("filters").unwrapOr(String("[]"))) {
+        case Result.Ok(filters) { q.filters = filters }
+        case Result.Err(why) { return Result.Err(problem(400, why)) }
+    }
+    q.first = 0
+    q.last = 9223372036854775807
+    q.limit = TAIL_ROWS + 1
+    local ctx = req.fiber()
+    local entry = app.store.newest()
+    return Result.Ok(events(move |w: *BodyWriter| { follow(app, ctx, w, q, entry) }))
+}
+
+/// Sends what comes in behind journal entry `entry` until the client is gone.
+fn follow(app: *App, ctx: *FiberContext, w: *BodyWriter, q: *Query, entry: u64) {
+    local sent = sysClockNanos()
+    w.write(": connected\n\n")
+    while !ctx.cancelled() {
+        ctx.sleepFor(TAIL_POLL_MS)
+        local news = app.store.since(&q.stream, entry)
+        local pieces = Vec<Piece>()
+        for r in news.parts {
+            pieces.push(pieceOfPart(&r.part))
+            if r.entry > entry { entry = r.entry }
+        }
+        local gap = news.missed
+        if gap { entry = app.store.newest() }
+        local rows = Vec<String>()
+        if !pieces.isEmpty() {
+            local result: Result<Vec<String>, StoreError> = Result.Ok(Vec<String>())
+            local (out, found, store) = (&result, &pieces, app.store)
+            local deadline = sysClockNanos() + app.queryTimeoutMs * 1000000
+            if !store.read(ctx, |on: *FiberContext| { *out = rowsOf(on, store, q, found, deadline) }) || result.isErr() { gap = true }
+            else { rows = result.unwrap() }
+        }
+        if rows.length() > TAIL_ROWS {
+            rows.pop()              // the oldest one
+            gap = true
+        }
+        if gap && !w.event("gap", &String("{}")) { return }
+        if !rows.isEmpty() {
+            local data = String("[")
+            for i in 0..rows.length() {
+                if i > 0 { data.append(",") }
+                data.append(rows.get(rows.length() - 1 - i))
+            }
+            data.append("]")
+            if !w.event("rows", &data) { return }
+            sent = sysClockNanos()
+        } else if sysClockNanos() - sent > TAIL_PING_NANOS {
+            if !w.write(": ping\n\n") { return }
+            sent = sysClockNanos()
+        }
+    }
+}

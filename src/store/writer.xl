@@ -1,0 +1,245 @@
+// Puts parts into the journal. Requests that come at about the same time share one entry, and each of them waits until it is durable.
+//
+// Several processes may write to one journal. An entry is made only if its number is free; who finds it taken reads what the other one
+// wrote and takes the next number. So every process that writes knows all entries before its own.
+from "std" import String, Vec, Arc, Option, Result, arcOf, format
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, Signal
+from "github.com/hasirciogluhq/xl-fiber/shared" import SharedChannel
+from "github.com/hasirciogluhq/xl-fiber/channel" import UNBOUNDED
+from "github.com/hasirciogluhq/xl-log" import Logger, error, field, info
+from "catalog" import Catalog
+from "error" import StoreError, describe
+from "facts" import Facts
+from "journal" import Part, decodeEntry, encodeEntry
+from "objects" import Objects
+from "state" import numberName, numberOf
+
+/// An entry gets no more parts once it has this many bytes.
+const ENTRY_BYTES: usize = 33554432
+/// With a shared store the numbers of old entries become free again after a while (`GRACE_SHARED` in upkeep.xl). A writer that has not
+/// looked at the journal for this long looks before it writes, so that it never uses such a number.
+const TRUST_NANOS: i64 = 600000000000
+
+/// A request that waits for its part to be durable. It stands on the stack of its fiber.
+export class Waiting {
+    part: Arc<Part>
+    finished: Signal
+    failure: Option<StoreError>
+
+    fn init(self, part: Arc<Part>) {
+        self.part = part
+        self.failure = Option.None
+    }
+}
+
+export class JournalWriter {
+    objects: Objects
+    facts: *Facts
+    catalog: *Catalog
+    log: *Logger
+    incoming: SharedChannel<*Waiting>
+    flushMs: i64                // how long an entry stays open for more parts
+    next: u64                   // the number of the next entry
+    lookedAt: i64               // when `next` was last checked against the store
+    failing: i32                // 1 while the last write failed; read by other threads
+    now: fn() -> i64
+
+    fn init(self, objects: Objects, facts: *Facts, catalog: *Catalog, log: *Logger, flushMs: i64, now: fn() -> i64) {
+        self.objects = objects
+        self.facts = facts
+        self.catalog = catalog
+        self.log = log
+        self.incoming = SharedChannel<*Waiting>(UNBOUNDED)
+        self.flushMs = flushMs
+        self.next = 1
+        self.lookedAt = 0
+        self.failing = 0
+        self.now = now
+    }
+
+    fn isFailing(self) -> bool { return __builtin_atomicLoad(&self.failing, MemoryOrder.acquire) != 0 }
+
+    /// Reads the catalog and every journal entry that is not known yet.
+    fn catchUp(self, ctx: *FiberContext) -> Result<bool, StoreError> {
+        self.catalog.refresh(ctx)?
+        local start = self.facts.state().get().journalFrom
+        if start > self.next { self.next = start }
+        for name in self.objects.list(ctx, "journal", &numberName(self.next - 1))? {
+            local n = numberOf(name)
+            if n < self.next { continue }
+            if n > self.next { error(self.log, "journal entries are missing", field("first", self.next), field("end", n)) }
+            self.adopt(ctx, n)?
+        }
+        self.lookedAt = self.now()
+        return Result.Ok(true)
+    }
+
+    /// Takes over entry `n`, which this process did not write or has forgotten.
+    fn adopt(self, ctx: *FiberContext, n: u64) -> Result<bool, StoreError> {
+        local name = format("journal/{}", &numberName(n))
+        switch self.objects.get(ctx, &name) {
+            case Result.Ok(data) {
+                switch decodeEntry(&data) {
+                    case Result.Ok(parts) { self.facts.publish(n, &parts, self.now()) }
+                    case Result.Err(e) {
+                        // The rest of the journal is good, so go on. The copy is for whoever looks into it.
+                        error(self.log, "a journal entry cannot be read", field("entry", n), field("error", &describe(&e)))
+                        self.objects.put(ctx, &format("damaged/{}", &numberName(n)), &data)?
+                    }
+                }
+            }
+            case Result.Err(e) {
+                switch e {
+                    case StoreError.NotFound {
+                        // Another process has moved it into segments since the listing.
+                        self.catalog.refresh(ctx)?
+                        if self.facts.state().get().journalFrom <= n { return Result.Err(e) }
+                    }
+                    default { return Result.Err(e) }
+                }
+            }
+        }
+        local start = self.facts.state().get().journalFrom
+        self.next = start > n + 1 ? start : n + 1
+        return Result.Ok(true)
+    }
+
+    /// Serves `incoming` until it is closed or the task is cancelled.
+    fn run(self, ctx: *FiberContext) {
+        while true {
+            local batch = Vec<*Waiting>()
+            local bytes: usize = 0
+            switch self.incoming.recv(ctx) {
+                case Option.Some(first) {
+                    batch.push(first)
+                    bytes = first.part.get().bytes.length()
+                }
+                case Option.None { return }
+            }
+            ctx.sleepFor(self.flushMs)
+            while bytes < ENTRY_BYTES {
+                switch self.incoming.tryRecv() {
+                    case Option.Some(more) {
+                        batch.push(more)
+                        bytes += more.part.get().bytes.length()
+                    }
+                    case Option.None { break }
+                }
+            }
+            self.write(ctx, &batch)
+        }
+    }
+
+    /// Writes one entry and wakes everybody in `batch`.
+    fn write(self, ctx: *FiberContext, batch: *Vec<*Waiting>) {
+        local parts = Vec<Arc<Part>>()
+        for w in *batch { parts.push((*w).part.clone()) }
+        local result = self.store(ctx, &parts)
+        local failed = result.isErr()
+        if failed {
+            local e = result.unwrapErr()
+            error(self.log, "the journal cannot be written", field("requests", batch.length()), field("error", &describe(&e)))
+            for w in *batch { (*w).failure = Option.Some(StoreError.Failed(describe(&e))) }
+        } else if self.isFailing() { info(self.log, "the journal can be written again") }
+        __builtin_atomicStore(&self.failing, failed ? 1 : 0, MemoryOrder.release)
+        for w in *batch { (*w).finished.fire() }       // `w` is gone after this
+    }
+
+    fn store(self, ctx: *FiberContext, parts: *Vec<Arc<Part>>) -> Result<bool, StoreError> {
+        if self.objects.isShared() && self.now() - self.lookedAt > TRUST_NANOS { self.catchUp(ctx)? }
+        local data = encodeEntry(parts)
+        while true {
+            switch self.objects.create(ctx, &format("journal/{}", &numberName(self.next)), &data) {
+                case Result.Ok(done) {
+                    self.facts.publish(self.next, parts, self.now())
+                    self.next++
+                    self.lookedAt = self.now()
+                    return Result.Ok(true)
+                }
+                case Result.Err(e) {
+                    switch e {
+                        case StoreError.Exists { self.adopt(ctx, self.next)? }
+                        default { return Result.Err(e) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#if test
+from "std" import assert
+from "github.com/hasirciogluhq/xl-log" import Format, Level, Output
+from "../row/row" import rowAt
+from "../row/writer" import RowWriter
+from "fake" import Fake
+from "journal" import partOf
+
+fn clock() -> i64 { return 1000 }
+
+/// One process of its own on `fake`.
+class Side {
+    facts: Facts
+    catalog: Catalog
+    log: Logger
+    writer: JournalWriter
+    lines: String
+
+    fn init(self, fake: *Fake) {
+        self.facts = Facts()
+        self.log = Logger(Level.Error, Format.Json, Output.To(self.lines))
+        self.catalog = Catalog(*fake, &self.facts, clock)
+        self.writer = JournalWriter(*fake, &self.facts, &self.catalog, &self.log, 0, clock)
+    }
+
+    fn add(self, time: i64) -> bool {
+        local w = RowWriter(1)
+        w.add(&rowAt(time))
+        local parts = Vec<Arc<Part>>()
+        parts.push(arcOf(partOf(&String("s"), &w).unwrap()))
+        return self.writer.store(nil, &parts).isOk()
+    }
+
+    fn times(self) -> String {
+        local out = String()
+        for r in self.facts.recents() { out.append(format("{}:{} ", r.entry, r.part.get().first)) }
+        return out
+    }
+}
+
+@test fn twoProcessesShareAJournal() {
+    local fake = Fake()
+    fake.shared = true
+    local (a, b) = (new Side(&fake), new Side(&fake))
+    defer delete a
+    defer delete b
+    a.writer.catchUp(nil).unwrap()
+    b.writer.catchUp(nil).unwrap()
+    assert!(a.add(10) && b.add(20) && a.add(30))
+    assert!(a.times().equals("1:10 2:20 3:30 ") && b.times().equals("1:10 2:20 "))
+    b.writer.catchUp(nil).unwrap()
+    assert!(b.times().equals("1:10 2:20 3:30 "))
+}
+
+@test fn aNewProcessFindsWhatWasWritten() {
+    local fake = Fake()
+    local a = new Side(&fake)
+    defer delete a
+    assert!(a.add(10) && a.add(20))
+    fake.all.get(String("journal/00000000000000000001")).unwrap().ptr[40] ^= 1
+    local b = new Side(&fake)
+    defer delete b
+    b.writer.catchUp(nil).unwrap()
+    assert!(b.times().equals("2:20 ") && fake.names("damaged").length() == 1 && b.writer.next == 3)
+}
+
+@test fn aFailedWriteLeavesNothing() {
+    local fake = Fake()
+    local a = new Side(&fake)
+    defer delete a
+    fake.failing = true
+    assert!(!a.add(10) && a.times().length() == 0)
+    fake.failing = false
+    assert!(a.add(20) && a.times().equals("1:20 "))
+}
+#endif

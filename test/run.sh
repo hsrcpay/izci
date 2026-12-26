@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# What CI runs: the inline tests of every file, then the program on a disk and, with MOTO (the path of a moto_server,
+# https://github.com/getmoto/moto), on S3.
+set -u
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+server=
+trap '[ -n "$server" ] && kill "$server"; rm -rf "$work"' EXIT
+fail=0
+
+xl pkg install || exit 1
+echo "== inline tests"
+# A file also runs the tests of the files it imports, so these cover all of src.
+timeout 600 xl test --test -q src/config.xl src/auth/keys.xl src/ingest/otlp.xl src/query/index.xl src/store/upkeep.xl || fail=1
+
+echo "== the program"
+xl build -O2 -o "$work/izci" src/main.xl || exit 1
+timeout 120 test/e2e.py "$work/izci" disk || fail=1
+if [ -n "${MOTO:-}" ]; then
+  "$MOTO" -p 5555 >"$work/moto.log" 2>&1 &
+  server=$!
+  curl -s --noproxy '*' --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:5555/ -o /dev/null || exit 1
+  timeout 120 test/e2e.py "$work/izci" s3 http://127.0.0.1:5555 || fail=1
+fi
+exit $fail

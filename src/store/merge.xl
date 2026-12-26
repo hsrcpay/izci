@@ -1,0 +1,183 @@
+// Merges pieces of one stream into segments: rows in the order of their times, each segment within one day.
+from "std" import String, Vec, Option, Result, Arc, assert
+from "github.com/hasirciogluhq/xl-column" import Block, ColumnType, Segment
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "../row/row" import TIME
+from "../row/time" import dayOf
+from "../row/writer" import RowWriter
+from "error" import StoreError
+from "objects" import Objects
+from "piece" import Piece, PieceReader, openPiece
+
+/// A segment ends when it has this many bytes.
+export const SEGMENT_BYTES: usize = 33554432
+
+/// A finished segment that is not stored yet.
+export class Merged {
+    bytes: String
+    first: i64
+    last: i64
+    rows: u64
+}
+
+/// The next row of a piece.
+class Cursor {
+    reader: PieceReader
+    timeColumn: usize
+    group: usize
+    row: usize
+    blocks: Vec<Block>          // of all columns in the open group
+
+    /// Goes to the start of `group`; false when there is none.
+    fn load(self, group: usize) -> Result<bool, StoreError> {
+        local segment = self.reader.segment()
+        self.blocks.clear()
+        self.group = group
+        self.row = 0
+        if group >= segment.groupCount() { return Result.Ok(false) }
+        for column in 0..segment.columnCount() { self.blocks.push(self.reader.block(column, group)?) }
+        return Result.Ok(true)
+    }
+
+    fn next(self) -> Result<bool, StoreError> {
+        self.row++
+        if self.row < self.reader.segment().groupRows(self.group) { return Result.Ok(true) }
+        return self.load(self.group + 1)
+    }
+
+    fn time(self) -> i64 { return self.blocks.get(self.timeColumn).intAt(self.row) }
+
+    fn copyTo(self, w: *RowWriter) {
+        local segment = self.reader.segment()
+        for block, column in self.blocks {
+            if column != self.timeColumn { w.copy(segment.name(column), segment.kind(column), block, self.row) }
+        }
+        w.endRow(self.time())
+    }
+}
+
+fn openCursor(ctx: *FiberContext, objects: Objects, piece: *Piece) -> Result<Cursor, StoreError> {
+    local c = Cursor()
+    c.reader = openPiece(ctx, objects, piece, Option.None, true)?
+    local at = c.reader.segment().find(&String(TIME), ColumnType.Int)
+    if at.isNone() { return Result.Err(StoreError.Failed(String("a segment without times"))) }
+    c.timeColumn = at.unwrap()
+    c.load(0)?
+    return Result.Ok(c)
+}
+
+fn byFirst(a: *Piece, b: *Piece) -> i32 { return a.first < b.first ? -1 : a.first > b.first ? 1 : 0 }
+
+/// Merges `pieces`, which it sorts, and gives each segment to `store` when it is full. A piece is open only while its times are due, so
+/// memory holds the pieces that overlap, not all of them.
+export fn merge<S: fn(*Merged) -> Result<bool, StoreError>>(ctx: *FiberContext, objects: Objects, pieces: *Vec<Piece>, segmentBytes: usize, store: S)
+    -> Result<bool, StoreError> {
+    pieces.sortBy(byFirst)
+    local open = Vec<Cursor>()
+    local waiting: usize = 0
+    local w = RowWriter(6)
+    while true {
+        if open.isEmpty() {
+            if waiting == pieces.length() { break }
+            open.push(openCursor(ctx, objects, pieces.get(waiting))?)
+            waiting++
+        }
+        local least = leastOf(&open)
+        // A piece that starts no later than the next row takes part from now on.
+        while waiting < pieces.length() && pieces.get(waiting).first <= open.get(least).time() {
+            open.push(openCursor(ctx, objects, pieces.get(waiting))?)
+            waiting++
+            least = leastOf(&open)
+        }
+        local cursor = open.get(least)
+        local time = cursor.time()
+        if w.rows() > 0 && (dayOf(time) != dayOf(w.last) || w.rows() % 256 == 0 && w.size() >= segmentBytes) { store(&finished(&w))? }
+        cursor.copyTo(&w)
+        if !cursor.next()? { open.remove(least) }
+    }
+    if w.rows() > 0 { store(&finished(&w))? }
+    return Result.Ok(true)
+}
+
+/// The cursor with the earliest row; of equal ones the first.
+fn leastOf(open: *Vec<Cursor>) -> usize {
+    local least: usize = 0
+    for i in 1..open.length() { if open.get(i).time() < open.get(least).time() { least = i } }
+    return least
+}
+
+fn finished(w: *RowWriter) -> Merged {
+    local m = Merged()
+    m.first = w.first
+    m.last = w.last
+    m.rows = w.rows() as u64
+    m.bytes = w.finish()
+    return m
+}
+
+#if test
+from "std" import arcOf, format
+from "github.com/hasirciogluhq/xl-column" import Memory, Value, openSegment
+from "../row/row" import Row, rowAt
+from "../row/time" import DAY
+from "../row/writer" import MAX_COLUMNS, REST
+from "fake" import Fake
+from "journal" import partOf
+from "piece" import pieceOfPart
+
+fn pieceOf(rows: *Vec<Row>) -> Piece {
+    local w = RowWriter(1)
+    for r in *rows { w.add(r) }
+    return pieceOfPart(&arcOf(partOf(&String("s"), &w).unwrap()))
+}
+
+fn rowsAt(times: []i64) -> Vec<Row> {
+    local out = Vec<Row>()
+    for t in times {
+        local r = rowAt(*t)
+        r.put("n", Value.Int(*t))
+        out.push(r)
+    }
+    return out
+}
+
+@test fn rowsAreInOrderAndDaysApart() {
+    local a: [i64; 4] = [1, 5, 9, DAY + 2]
+    local b: [i64; 3] = [2, 5, DAY + 1]
+    local pieces = Vec<Piece>()
+    pieces.push(pieceOf(&rowsAt(b[..])))
+    pieces.push(pieceOf(&rowsAt(a[..])))
+    local fake = Fake()
+    local seen = String()
+    local out = &seen
+    merge(nil, fake, &pieces, SEGMENT_BYTES, |m: *Merged| -> Result<bool, StoreError> {
+        local source = Memory(&m.bytes)
+        local s = openSegment(source, m.bytes.length() as u64).unwrap()
+        local block = s.readBlocks(source, s.find(&String("n"), ColumnType.Int).unwrap(), 0, 1).unwrap()
+        for row in 0..s.rows() { out.append(format("{} ", block.get(0).intAt(row) % DAY)) }
+        out.append(format("({}-{}: {}) ", m.first % DAY, m.last % DAY, m.rows))
+        return Result.Ok(true)
+    }).unwrap()
+    assert!(seen.equals("1 2 5 5 9 (1-9: 5) 1 2 (1-2: 2) "))
+}
+
+@test fn fieldsWithoutAColumnAreKept() {
+    local pieces = Vec<Piece>()
+    for half in 0 as i64..2 {
+        local r = rowAt(half)
+        for i in 0..200 { r.put(format("f{}_{}", half, i).asStr(), Value.Int(i as i64)) }
+        local rows = Vec<Row>()
+        rows.push(r)
+        pieces.push(pieceOf(&rows))
+    }
+    local fake = Fake()
+    merge(nil, fake, &pieces, SEGMENT_BYTES, |m: *Merged| -> Result<bool, StoreError> {
+        local source = Memory(&m.bytes)
+        local s = openSegment(source, m.bytes.length() as u64).unwrap()
+        assert!(s.columnCount() == MAX_COLUMNS && m.rows == 2)
+        local rest = s.readBlocks(source, s.find(&String(REST), ColumnType.Text).unwrap(), 0, 1).unwrap()
+        assert!(rest.get(0).isNull(0) && String(rest.get(0).textAt(1)).endsWith("\"f1_199\":199}"))
+        return Result.Ok(true)
+    }).unwrap()
+}
+#endif

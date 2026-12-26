@@ -1,0 +1,264 @@
+// What a query asks for, and how it is read from JSON. docs/api.md describes the members.
+from "std" import String, Vec, Option, Result, format, assert, toI64, toF64
+from "../json" import JsonReader, RawJson, decode, jsonable
+from "../ingest/intake" import isStreamName
+from "../row/time" import SECOND, DAY, parseTime, timeOfNumber
+
+/// A query keeps this many rows in memory at most.
+const MAX_ROWS = 10000
+const DEFAULT_ROWS = 100
+const MAX_FILTERS = 50
+const MAX_GROUP_FIELDS = 3
+const MAX_AGGREGATES = 10
+/// Buckets of an interval over the whole time range.
+const MAX_BUCKETS = 10000
+
+/// How a value is compared. The other operators are one of these turned round.
+export enum Op { Equal, Contains, Greater, GreaterOrEqual, Less, LessOrEqual, Exists }
+
+/// A value to compare with, in every type it can stand for: `"200"` finds the number 200 and the text.
+export struct Operand {
+    text: String
+    lower: String
+    isText: bool                // it was written as a string
+    whole: Option<i64>
+    real: Option<f64>
+    truth: Option<bool>
+}
+
+/// A row passes when one of the operands matches; with `negate`, when none does. A row without the field matches nothing.
+export struct Filter {
+    field: String
+    op: Op
+    negate: bool
+    operands: Vec<Operand>
+}
+
+export enum Function { Count, Sum, Min, Max, Average }
+
+/// A number for each group: of the numbers in `field`, or of the rows that have the field for `Count` (all rows when it is empty).
+export struct Aggregate { function: Function, field: String }
+
+export class Query {
+    stream: String
+    first: i64                  // both included
+    last: i64
+    filters: Vec<Filter>
+    limit: usize
+    offset: usize
+    oldestFirst: bool
+    groupBy: Vec<String>
+    interval: i64               // nanoseconds; 0 without buckets
+    aggregates: Vec<Aggregate>
+
+    /// Whether it asks for groups and not for rows.
+    fn isGrouped(self) -> bool { return self.interval > 0 || !self.groupBy.isEmpty() || !self.aggregates.isEmpty() }
+}
+
+@jsonable
+class FilterBody {
+    field: String
+    op: String
+    @optional value: RawJson
+}
+
+@jsonable
+class AggregateBody {
+    @rename("fn") function: String
+    @optional field: String
+}
+
+@jsonable
+class QueryBody {
+    stream: String
+    @rename("from") start: RawJson
+    @rename("to") end: RawJson
+    @optional filters: Vec<FilterBody>
+    limit: Option<u32>
+    offset: Option<u32>
+    order: Option<String>
+    @optional groupBy: Vec<String>
+    interval: Option<String>
+    @optional aggregates: Vec<AggregateBody>
+}
+
+/// Reads a query, or says what is wrong with it.
+export fn parseQuery(text: *String) -> Result<Query, String> {
+    local body = decode<QueryBody>(text.asStr())?
+    local q = Query()
+    if !isStreamName(&body.stream) { return Result.Err(String("stream: not a name of a stream")) }
+    q.stream = body.stream.clone()
+    q.first = timeIn(&body.start, "from")?
+    local end = timeIn(&body.end, "to")?
+    if end <= q.first { return Result.Err(String("to: must be later than `from`")) }
+    q.last = end - 1
+    q.filters = filtersOf(&body.filters)?
+    q.offset = body.offset.unwrapOr(0) as usize
+    q.limit = body.limit.unwrapOr(DEFAULT_ROWS) as usize
+    if q.offset + q.limit > MAX_ROWS { return Result.Err(format("limit: `offset` and `limit` together are more than {}", MAX_ROWS)) }
+    switch body.order {
+        case Option.Some(order) {
+            if order.equals("asc") { q.oldestFirst = true } else if !order.equals("desc") { return Result.Err(String("order: must be asc or desc")) }
+        }
+        case Option.None { }
+    }
+    parseGroups(&body, &q)?
+    return Result.Ok(q)
+}
+
+/// Reads filters alone, as a JSON array.
+export fn parseFilters(text: *String) -> Result<Vec<Filter>, String> {
+    local bodies = decode<Vec<FilterBody>>(text.asStr())?
+    return filtersOf(&bodies)
+}
+
+fn filtersOf(bodies: *Vec<FilterBody>) -> Result<Vec<Filter>, String> {
+    if bodies.length() > MAX_FILTERS { return Result.Err(format("filters: more than {}", MAX_FILTERS)) }
+    local out = Vec<Filter>()
+    for f, i in *bodies {
+        switch filterOf(&f.field, &f.op, &f.value.text) {
+            case Result.Ok(filter) { out.push(filter) }
+            case Result.Err(why) { return Result.Err(format("filters[{}].{}", i, &why)) }
+        }
+    }
+    return Result.Ok(out)
+}
+
+fn parseGroups(body: *QueryBody, q: *Query) -> Result<bool, String> {
+    if body.groupBy.length() > MAX_GROUP_FIELDS { return Result.Err(format("groupBy: more than {} fields", MAX_GROUP_FIELDS)) }
+    for name in body.groupBy { q.groupBy.push(name.clone()) }
+    switch body.interval {
+        case Option.Some(text) {
+            q.interval = widthOf(&text)
+            if q.interval == 0 { return Result.Err(String("interval: must be a number with s, m, h or d, such as 5m")) }
+            if (q.last - q.first) / q.interval >= MAX_BUCKETS { return Result.Err(format("interval: more than {} buckets", MAX_BUCKETS)) }
+        }
+        case Option.None { }
+    }
+    if body.aggregates.length() > MAX_AGGREGATES { return Result.Err(format("aggregates: more than {}", MAX_AGGREGATES)) }
+    for a, i in body.aggregates {
+        local function = Function.Count
+        if a.function.equals("sum") { function = Function.Sum }
+        else if a.function.equals("min") { function = Function.Min }
+        else if a.function.equals("max") { function = Function.Max }
+        else if a.function.equals("avg") { function = Function.Average }
+        else if !a.function.equals("count") { return Result.Err(format("aggregates[{}].fn: must be count, sum, min, max or avg", i)) }
+        if function != Function.Count && a.field.length() == 0 { return Result.Err(format("aggregates[{}].field: is missing", i)) }
+        q.aggregates.push(Aggregate { function: function, field: a.field.clone() })
+    }
+    return Result.Ok(true)
+}
+
+/// A time as RFC 3339 or as a number, see `timeOfNumber`.
+fn timeIn(raw: *RawJson, member: str) -> Result<i64, String> {
+    local r = JsonReader(raw.text.asStr())
+    local text = String()
+    local time: Option<i64> = Option.None
+    if r.peek() == b'"' {
+        r.string(&text)
+        time = parseTime(text.asStr())
+    } else if r.number(&text) {
+        local n: i64 = 0
+        if toI64(&text, &n) { time = timeOfNumber(n) }
+    }
+    switch time {
+        case Option.Some(t) { return Result.Ok(t) }
+        case Option.None { return Result.Err(format("{}: must be a time such as 2026-12-26T10:00:00Z", member)) }
+    }
+}
+
+/// `5m` in nanoseconds; 0 when it is no such text.
+fn widthOf(text: *String) -> i64 {
+    local n: i64 = 0
+    if text.length() < 2 || !toI64(&text.slice(0, text.length() - 1), &n) || n <= 0 || n > 100000 { return 0 }
+    switch text.at(text.length() - 1) {
+        case b's' { return n * SECOND }
+        case b'm' { return n * 60 * SECOND }
+        case b'h' { return n * 3600 * SECOND }
+        case b'd' { return n <= 36500 ? n * DAY : 0 }
+        default { return 0 }
+    }
+}
+
+/// `value` is JSON: a value, or an array of them.
+fn filterOf(field: *String, op: *String, value: *String) -> Result<Filter, String> {
+    if field.length() == 0 { return Result.Err(String("field: is empty")) }
+    local f = Filter { field: field.clone(), op: Op.Equal, negate: false, operands: Vec<Operand>() }
+    if op.equals("eq") { f.op = Op.Equal }
+    else if op.equals("ne") {
+        f.op = Op.Equal
+        f.negate = true
+    } else if op.equals("contains") { f.op = Op.Contains }
+    else if op.equals("not_contains") {
+        f.op = Op.Contains
+        f.negate = true
+    } else if op.equals("gt") { f.op = Op.Greater }
+    else if op.equals("gte") { f.op = Op.GreaterOrEqual }
+    else if op.equals("lt") { f.op = Op.Less }
+    else if op.equals("lte") { f.op = Op.LessOrEqual }
+    else if op.equals("exists") { f.op = Op.Exists }
+    else if op.equals("missing") {
+        f.op = Op.Exists
+        f.negate = true
+    } else { return Result.Err(String("op: must be eq, ne, contains, not_contains, gt, gte, lt, lte, exists or missing")) }
+    if f.op == Op.Exists { return Result.Ok(f) }
+
+    local r = JsonReader(value.asStr())
+    if r.peek() == b'[' {
+        r.beginArray()
+        while r.nextElement() { f.operands.push(operandOf(&r)?) }
+    } else { f.operands.push(operandOf(&r)?) }
+    if f.operands.isEmpty() || f.operands.length() > 1000 { return Result.Err(String("value: must have 1 to 1000 values")) }
+    return Result.Ok(f)
+}
+
+fn operandOf(r: *JsonReader) -> Result<Operand, String> {
+    local o = Operand { text: String(), lower: String(), isText: false, whole: Option.None, real: Option.None, truth: Option.None }
+    if r.peek() == b'"' {
+        o.isText = true
+        r.string(&o.text)
+    } else { o.text = String(r.raw()) }
+    if o.text.equals("true") { o.truth = Option.Some(true) }
+    else if o.text.equals("false") { o.truth = Option.Some(false) }
+    else if !o.isText && (o.text.length() == 0 || o.text.equals("null") || o.text.at(0) == b'{' || o.text.at(0) == b'[') {
+        return Result.Err(String("value: must be a string, a number, true, false or an array of them"))
+    }
+    o.lower = o.text.toLowerAscii()
+    local whole: i64 = 0
+    local real: f64 = 0.0
+    if toI64(&o.text, &whole) { o.whole = Option.Some(whole) }
+    if toF64(&o.text, &real) { o.real = Option.Some(real) }
+    return Result.Ok(o)
+}
+
+#if test
+fn problem(members: str) -> String {
+    local text = String("{\"stream\":\"s\",\"from\":\"2026-12-26T10:00:00Z\",\"to\":\"2026-12-26T11:00:00Z\"")
+    text.append(members)
+    text.append("}")
+    switch parseQuery(&text) {
+        case Result.Ok(_) { return String() }
+        case Result.Err(why) { return why }
+    }
+}
+
+@test fn whatIsWrongWithAQuery() {
+    assert!(problem("").length() == 0 && problem(",\"interval\":\"1m\",\"limit\":10000").length() == 0)
+    assert!(problem(",\"filters\":[{\"field\":\"a\",\"op\":\"is\"}]").startsWith("filters[0].op: must be eq"))
+    assert!(problem(",\"filters\":[{\"field\":\"a\",\"op\":\"eq\"}]").startsWith("filters[0].value: must be"))
+    assert!(problem(",\"filters\":[{\"field\":\"a\",\"op\":\"eq\",\"value\":[]}]").startsWith("filters[0].value: must have"))
+    assert!(problem(",\"filters\":[{\"field\":\"a\",\"op\":\"eq\",\"value\":[{}]}]").startsWith("filters[0].value: must be"))
+    assert!(problem(",\"limit\":10001").startsWith("limit: ") && problem(",\"order\":\"up\"").startsWith("order: "))
+    assert!(problem(",\"interval\":\"5\"").startsWith("interval: ") && problem(",\"interval\":\"0m\"").startsWith("interval: "))
+    assert!(problem(",\"groupBy\":[\"a\",\"b\",\"c\",\"d\"]").startsWith("groupBy: "))
+    assert!(problem(",\"aggregates\":[{\"fn\":\"sum\"}]").startsWith("aggregates[0].field: is missing"))
+    assert!(problem(",\"from\":\"2026-12-26T12:00:00Z\"").startsWith("to: must be later"))
+}
+
+@test fn operandsStandForEveryTypeTheyLookLike() {
+    local f = filterOf(&String("a"), &String("ne"), &String("[200, \"200\", \"true\", 0.5]")).unwrap()
+    assert!(f.negate && f.op == Op.Equal && f.operands.length() == 4)
+    assert!(f.operands.get(1).whole.unwrap() == 200 && f.operands.get(1).isText && !f.operands.get(0).isText)
+    assert!(f.operands.get(2).truth.unwrap() && f.operands.get(3).whole.isNone())
+}
+#endif

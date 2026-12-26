@@ -1,0 +1,11 @@
+// Takes the rows that passed the filters. A query for rows and one for groups do different things with them.
+from "std" import Vec, Result
+from "../store/index" import StoreError
+from "rowgroup" import RowGroup
+
+export interface Sink {
+    /// False when no row between these two times can change the answer any more.
+    fn wants(self, first: i64, last: i64) -> bool
+    /// Takes the rows of `g`, a group of piece number `piece`, for which `mask` is true.
+    fn take(self, g: *RowGroup, piece: usize, mask: *Vec<bool>) -> Result<bool, StoreError>
+}

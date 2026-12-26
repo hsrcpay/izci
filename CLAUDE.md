@@ -1,0 +1,33 @@
+# izci
+
+An observability server in xlang: logs now, later traces, metrics, alerts and a dashboard.
+
+## Commits
+
+- Never add `Co-Authored-By` trailers or any AI attribution to commits, pull requests, tags or release notes unless explicitly asked.
+- Write short [Conventional Commits](https://www.conventionalcommits.org/) (`feat: ...`, `fix: ...`) that say what changed.
+- release-please makes the releases from them; never edit `CHANGELOG.md` or `.release-please-manifest.json`, or push a version tag, by hand.
+- The only long-lived branch is `main`.
+
+## Layout
+
+| Folder | What it does | What it does not do |
+|---|---|---|
+| `src/row` | a record: its time, fields and columns | |
+| `src/store` | the journal, the catalog, the segments; the only one that reads and writes objects | know HTTP or queries |
+| `src/ingest` | bodies to records, and the rules every record goes through | know HTTP |
+| `src/query` | reads a query and runs it on the pieces the store gives | know HTTP |
+| `src/auth` | API keys | |
+| `src/http` | routes; the only one besides `src/main.xl` that uses xl-web | |
+
+- `src/json.xl` is the only file that names the package of the JSON reader. xl-web will change when HTTP leaves xl-std; keep it that way.
+- The name of the product stands in `src/name.xl`, `xlang.toml`, `release-please-config.json`, `test/` and the documents only.
+- `src/store/index.xl` is the facade of the store. A `Store` must not move after `start`.
+- An acknowledged record must survive `kill -9`. `test/e2e.py` checks that.
+- What a released version wrote must stay readable: `docs/storage.md`.
+- Tests that use helpers under `#if test` stand under it too.
+
+## Documents
+
+- They live in `docs/`; `docs/INDEX.md` lists them. A change that makes one wrong corrects it in the same commit.
+- ASCII dashes only.

@@ -1,0 +1,223 @@
+// What the store knows right now: the current catalog, and the parts that are in the journal but not in a segment yet. Every thread asks
+// here; nothing in this file waits for a disk or a network.
+from "std" import String, Vec, Arc, Mutex, Option, HashMap, arcOf, mutexLock, mutexUnlock, assert
+from "github.com/hasirciogluhq/xl-column" import Segment
+from "journal" import Part
+from "piece" import Piece, pieceOfPart, pieceOfSegment
+from "state" import SegmentInfo, State, emptyState
+
+/// More footers than this are not kept.
+const MAX_FOOTERS = 4096
+
+export struct Recent {
+    entry: u64          // the number of its journal entry
+    at: i64             // when it was taken in
+    part: Arc<Part>
+}
+
+fn copyRecent(r: *Recent) -> Recent { return Recent { entry: r.entry, at: r.at, part: r.part.clone() } }
+
+/// What came in after an entry; see `Facts.since`.
+export class News {
+    parts: Vec<Recent>
+    missed: bool            // some of it is in segments already
+}
+
+/// What the parts and segments of a stream hold together.
+export class StreamInfo {
+    name: String
+    rows: u64
+    bytes: u64
+    first: i64
+    last: i64
+}
+
+export class Facts {
+    lock: Mutex
+    current: Arc<State>
+    recent: Vec<Recent>                         // in the order of the entries
+    recentBytes: usize
+    waitingBytes: usize                         // of parts on their way into the journal
+    lastEntry: u64
+    footers: HashMap<String, Arc<Segment>>      // by the name of the segment
+
+    fn init(self) {
+        self.current = arcOf(emptyState())
+        self.recent = Vec<Recent>()
+        self.footers = HashMap<String, Arc<Segment>>()
+    }
+
+    fn state(self) -> Arc<State> {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        return self.current.clone()
+    }
+
+    /// Makes `s` the current catalog, unless a newer one is known. The parts whose rows are in its segments go in the same moment, so a
+    /// query sees each row once.
+    fn install(self, s: State) {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        if s.version <= self.current.get().version { return }
+        local start = s.journalFrom
+        self.current = arcOf(s)
+        self.recent.retain(|r: *Recent| r.entry >= start)
+        self.recentBytes = 0
+        for r in self.recent { self.recentBytes += r.part.get().size() }
+        self.footers.clear()
+    }
+
+    /// Adds the parts of a journal entry, unless their rows are in segments already.
+    fn publish(self, entry: u64, parts: *Vec<Arc<Part>>, now: i64) {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        if entry > self.lastEntry { self.lastEntry = entry }
+        if entry < self.current.get().journalFrom { return }
+        for p in *parts {
+            self.recent.push(Recent { entry: entry, at: now, part: p.clone() })
+            self.recentBytes += p.get().size()
+        }
+    }
+
+    /// Counts `bytes` that want into the journal; false when they would pass `limit`.
+    fn admit(self, bytes: usize, limit: usize) -> bool {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        if self.recentBytes + self.waitingBytes + bytes > limit { return false }
+        self.waitingBytes += bytes
+        return true
+    }
+
+    /// Takes back what `admit` counted.
+    fn release(self, bytes: usize) {
+        mutexLock(&self.lock)
+        self.waitingBytes -= bytes
+        mutexUnlock(&self.lock)
+    }
+
+    /// Every part that is not in a segment.
+    fn recents(self) -> Vec<Recent> {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        local out = Vec<Recent>()
+        for r in self.recent { out.push(copyRecent(r)) }
+        return out
+    }
+
+    /// The parts of `stream` behind journal entry `entry`.
+    fn since(self, stream: *String, entry: u64) -> News {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        local news = News()
+        news.missed = self.current.get().journalFrom > entry + 1
+        for r in self.recent { if r.entry > entry && r.part.get().stream.equals(stream) { news.parts.push(copyRecent(r)) } }
+        return news
+    }
+
+    /// The last journal entry there is.
+    fn newest(self) -> u64 {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        return self.lastEntry
+    }
+
+    /// All rows of `stream` between two times, both included, as of now.
+    fn pieces(self, stream: *String, first: i64, last: i64) -> Vec<Piece> {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        local out = Vec<Piece>()
+        for s in self.current.get().segments {
+            if s.last >= first && s.first <= last && s.stream.equals(stream) { out.push(pieceOfSegment(s)) }
+        }
+        for r in self.recent {
+            local part = r.part.get()
+            if part.last >= first && part.first <= last && part.stream.equals(stream) { out.push(pieceOfPart(&r.part)) }
+        }
+        return out
+    }
+
+    /// The streams in the order of their names.
+    fn streams(self) -> Vec<StreamInfo> {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        local out = Vec<StreamInfo>()
+        for s in self.current.get().segments { count(&out, &s.stream, s.rows, s.bytes, s.first, s.last) }
+        for r in self.recent {
+            local part = r.part.get()
+            count(&out, &part.stream, part.segment.rows() as u64, part.bytes.length() as u64, part.first, part.last)
+        }
+        out.sortBy(byName)
+        return out
+    }
+
+    fn footer(self, name: *String) -> Option<Arc<Segment>> {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        switch self.footers.get(name.clone()) {
+            case Option.Some(s) { return Option.Some(s.clone()) }
+            case Option.None { return Option.None }
+        }
+    }
+
+    fn keepFooter(self, name: *String, footer: Arc<Segment>) {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        if self.footers.length() < MAX_FOOTERS { self.footers.put(name.clone(), footer) }
+    }
+}
+
+fn byName(a: *StreamInfo, b: *StreamInfo) -> i32 { return a.name.compare(b.name.asStr()) }
+
+fn count(all: *Vec<StreamInfo>, name: *String, rows: u64, bytes: u64, first: i64, last: i64) {
+    for s in *all {
+        if !s.name.equals(name) { continue }
+        s.rows += rows
+        s.bytes += bytes
+        if first < s.first { s.first = first }
+        if last > s.last { s.last = last }
+        return
+    }
+    local s = StreamInfo()
+    s.name = name.clone()
+    s.rows = rows
+    s.bytes = bytes
+    s.first = first
+    s.last = last
+    all.push(s)
+}
+
+#if test
+from "../row/row" import rowAt
+from "../row/writer" import RowWriter
+from "journal" import partOf
+from "state" import nextState
+
+fn partsAt(stream: str, time: i64) -> Vec<Arc<Part>> {
+    local w = RowWriter(1)
+    w.add(&rowAt(time))
+    local out = Vec<Arc<Part>>()
+    out.push(arcOf(partOf(&String(stream), &w).unwrap()))
+    return out
+}
+
+@test fn aCatalogReplacesTheParts() {
+    local facts = Facts()
+    facts.publish(1, &partsAt("a", 5), 0)
+    facts.publish(2, &partsAt("a", 7), 0)
+    assert!(facts.pieces(&String("a"), 0, 6).length() == 1 && facts.pieces(&String("b"), 0, 9).isEmpty())
+    local next = nextState(facts.state().get(), 0)
+    next.journalFrom = 2
+    facts.install(next)
+    assert!(facts.recents().length() == 1 && facts.recents().get(0).entry == 2)
+    facts.publish(1, &partsAt("a", 5), 0)
+    assert!(facts.recents().length() == 1 && facts.newest() == 2)
+    assert!(facts.since(&String("a"), 0).missed && !facts.since(&String("a"), 1).missed && facts.since(&String("a"), 1).parts.length() == 1)
+}
+
+@test fn memoryIsLimited() {
+    local facts = Facts()
+    assert!(facts.admit(60, 100) && !facts.admit(60, 100))
+    facts.release(60)
+    assert!(facts.admit(100, 100))
+}
+#endif
