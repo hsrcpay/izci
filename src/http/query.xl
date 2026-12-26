@@ -5,6 +5,7 @@ from "github.com/hasirciogluhq/xl-web" import BodyWriter, Problem, Request, Resp
 from "../auth/keys" import Scope
 from "../ingest/intake" import isStreamName
 from "../query/index" import Query, answer, parseFilters, parseQuery, rowsOf
+from "../query/metrics" import listMetrics, metricValues, parseMetricQuery
 from "../query/traces" import isTraceId, listTraces, oneTrace, parseTraceQuery
 from "../row/time" import formatTime, parseTime
 from "../store/index" import Piece, StoreError, pieceOfPart
@@ -19,6 +20,10 @@ const TAIL_PING_NANOS = 15000000000
 const TAIL_CHECK_NANOS = 5000000000
 /// The stream of the view of one trace when the request names none: where OTLP spans go without a header.
 const TRACE_STREAM = "traces"
+/// The same for metrics.
+const METRIC_STREAM = "metrics"
+/// How far back the list of metrics looks without `from`.
+const METRIC_LIST_SPAN: i64 = 86400000000000
 
 /// `POST /api/v1/query`
 export fn postQuery(app: *App, req: *Request) -> Result<Response, Problem> {
@@ -87,6 +92,53 @@ export fn getTrace(app: *App, req: *Request) -> Result<Response, Problem> {
             }
         }
         case Result.Err(e) { return Result.Err(storeProblem(&e)) }
+    }
+}
+
+/// `GET /api/v1/metrics?stream=<name>&from=<time>&to=<time>`: the metrics that have points in a time range.
+export fn getMetrics(app: *App, req: *Request) -> Result<Response, Problem> {
+    local grant = app.authorize(req, Scope.Query)?
+    local stream = req.query("stream").unwrapOr(String(METRIC_STREAM))
+    if !isStreamName(&stream) { return Result.Err(problem(400, "stream: must name a stream")) }
+    checkStream(&grant, &stream)?
+    local last = timeParam(req, "to", sysClockNanos())?
+    local first = timeParam(req, "from", last - METRIC_LIST_SPAN)?
+
+    local result: Result<String, StoreError> = Result.Ok(String())
+    local (out, of, store) = (&result, &stream, app.store)
+    local deadline = sysClockNanos() + app.queryTimeoutMs * 1000000
+    if !store.read(req.fiber(), |on: *FiberContext| { *out = listMetrics(on, store, of, first, last, deadline) }) {
+        return Result.Err(problem(503, "too many queries are running; try again later"))
+    }
+    switch result {
+        case Result.Ok(body) { return Result.Ok(jsonText(200, body)) }
+        case Result.Err(e) { return Result.Err(storeProblem(&e)) }
+    }
+}
+
+/// `POST /api/v1/metrics`: the values of one metric over time.
+export fn postMetrics(app: *App, req: *Request) -> Result<Response, Problem> {
+    local grant = app.authorize(req, Scope.Query)?
+    switch parseMetricQuery(&String(req.body()), METRIC_STREAM) {
+        case Result.Err(why) { return Result.Err(problem(400, why)) }
+        case Result.Ok(q) {
+            checkStream(&grant, &q.stream)?
+            local result: Result<Result<String, String>, StoreError> = Result.Ok(Result.Ok(String()))
+            local (out, query, store) = (&result, &q, app.store)
+            local deadline = sysClockNanos() + app.queryTimeoutMs * 1000000
+            if !store.read(req.fiber(), |on: *FiberContext| { *out = metricValues(on, store, query, deadline) }) {
+                return Result.Err(problem(503, "too many queries are running; try again later"))
+            }
+            switch result {
+                case Result.Ok(answered) {
+                    switch answered {
+                        case Result.Ok(body) { return Result.Ok(jsonText(200, body.clone())) }
+                        case Result.Err(why) { return Result.Err(problem(400, why.clone())) }
+                    }
+                }
+                case Result.Err(e) { return Result.Err(storeProblem(&e)) }
+            }
+        }
     }
 }
 

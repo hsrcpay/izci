@@ -211,6 +211,7 @@ def api(program, args, env):
     check((row["service"], row["level"], row["message"]) == ("worker", "error", "broken"), f"an OTLP record: {row}")
 
     traces(server)
+    metrics(server)
     keys(server)
     tail(server)
     dashboard(server)
@@ -276,6 +277,41 @@ def traces(server):
     check(trace["spans"][1]["parent_span_id"] == "1" * 16 and trace["spans"][1]["duration_ms"] == 20, "the fields of a span")
     check(server.call("GET", "/api/v1/traces/" + "c" * 32)[0] == 404, "no such trace")
     check(server.call("GET", "/api/v1/traces/xyz")[0] == 400, "no trace id")
+
+
+def metrics(server):
+    """A counter and a histogram, sent as OTLP and asked for over time."""
+    base = int((NOW - datetime.timedelta(seconds=600)).timestamp()) * 10**9
+
+    def point(seconds, **members):
+        return {"startTimeUnixNano": str(base), "timeUnixNano": str(base + seconds * 10**9), **members}
+
+    counter = {"name": "requests", "unit": "{request}", "sum": {"aggregationTemporality": 2, "isMonotonic": True,
+               "dataPoints": [point(10, asInt="5"), point(70, asInt="12")]}}
+    histogram = {"name": "duration", "unit": "ms", "histogram": {"aggregationTemporality": 1, "dataPoints": [
+        point(10, count="100", sum=1500, explicitBounds=[10, 20], bucketCounts=["50", "50", "0"])]}}
+    body = {"resourceMetrics": [{"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "api"}}]},
+                                 "scopeMetrics": [{"metrics": [counter, histogram]}]}]}
+    status, data = server.call("POST", "/v1/metrics", body)
+    check((status, data) == (200, b"{}"), f"OTLP metrics: {status} {data}")
+    status, data = server.call("POST", "/v1/metrics", {"resourceMetrics": [{"scopeMetrics": [{"metrics": [{"name": "m", "gauge": {"dataPoints": [{}]}}]}]}]})
+    check(status == 200 and json.loads(data)["partialSuccess"]["rejectedDataPoints"] == "1", f"a point without a value: {data}")
+
+    status, data = server.call("GET", "/api/v1/metrics")
+    names = [(m["name"], m["type"], m["services"]) for m in json.loads(data)["metrics"]]
+    check(status == 200 and names == [("duration", "histogram", ["api"]), ("requests", "sum", ["api"])], f"the list of metrics: {data}")
+
+    def values(metric, **members):
+        body = {"metric": metric, "from": stamp(-3600), "to": stamp(3600), "interval": "1d", **members}
+        status, data = server.call("POST", "/api/v1/metrics", body)
+        check(status == 200, f"metric {metric} {members}: {status} {data[:300]}")
+        return json.loads(data)["series"]
+
+    check(sum(p["value"] for p in values("requests")[0]["points"]) == 12, f"what a counter grew by: {values('requests')}")
+    grouped = values("duration", agg="p95", groupBy=["service"])
+    check(grouped[0]["by"] == {"service": "api"} and 19 < grouped[0]["points"][0]["value"] < 20, f"a percentile: {grouped}")
+    status, data = server.call("POST", "/api/v1/metrics", {"metric": "requests", "from": stamp(-3600), "to": stamp(3600), "agg": "p99"})
+    check(status == 400, f"an aggregation that does not fit: {status} {data}")
 
 
 def keys(server):

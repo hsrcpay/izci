@@ -1,10 +1,11 @@
-// The routes that take records: logs as plain JSON as Parseable takes it, and logs and traces as OTLP.
+// The routes that take records: logs as plain JSON as Parseable takes it, and logs, traces and metrics as OTLP.
 from "std" import String, Option, Result, JsonWriter, sysClockNanos
-from "github.com/hasirciogluhq/xl-otlp" import Encoding, acceptedBody, badRequestBody, contentTypeOf, encodingOf, failureBody, partialLogsBody, partialTracesBody, readLogs, readTraces
+from "github.com/hasirciogluhq/xl-otlp" import Encoding, acceptedBody, badRequestBody, contentTypeOf, encodingOf, failureBody, partialLogsBody, partialMetricsBody, partialTracesBody, readLogs, readMetrics, readTraces
 from "github.com/hasirciogluhq/xl-web" import Problem, Request, Response, bytes, problem
 from "../auth/keys" import Scope
 from "../ingest/intake" import Intake, isStreamName
 from "../ingest/json" import readRecords
+from "../ingest/metrics" import takeMetrics
 from "../ingest/otlp" import takeLogs
 from "../ingest/spans" import takeSpans
 from "../store/index" import StoreError
@@ -15,6 +16,7 @@ const STREAM_HEADER = "X-P-Stream"
 /// Where OTLP data goes when the header is not there: exporters do not send it on their own.
 const OTLP_LOGS = "logs"
 const OTLP_TRACES = "traces"
+const OTLP_METRICS = "metrics"
 /// A body takes about this many times its size while it is read.
 const READ_FACTOR = 4
 
@@ -85,6 +87,11 @@ export fn postOtlpTraces(app: *App, req: *Request) -> Result<Response, Problem> 
     return takeOtlp(app, req, OTLP_TRACES, readSpanRows, partialTracesBody)
 }
 
+/// `POST /v1/metrics`: the same for data points.
+export fn postOtlpMetrics(app: *App, req: *Request) -> Result<Response, Problem> {
+    return takeOtlp(app, req, OTLP_METRICS, readPointRows, partialMetricsBody)
+}
+
 /// Gives the records of a body to `into`; the body of the answer when it cannot be read.
 fn readLogRows(body: *String, encoding: Encoding, into: *Intake) -> String {
     switch readLogs(body, encoding) {
@@ -97,6 +104,14 @@ fn readLogRows(body: *String, encoding: Encoding, into: *Intake) -> String {
 fn readSpanRows(body: *String, encoding: Encoding, into: *Intake) -> String {
     switch readTraces(body, encoding) {
         case Result.Ok(traces) { takeSpans(&traces, into) }
+        case Result.Err(p) { return badRequestBody(encoding, &p) }
+    }
+    return String()
+}
+
+fn readPointRows(body: *String, encoding: Encoding, into: *Intake) -> String {
+    switch readMetrics(body, encoding) {
+        case Result.Ok(metrics) { takeMetrics(&metrics, into) }
         case Result.Err(p) { return badRequestBody(encoding, &p) }
     }
     return String()

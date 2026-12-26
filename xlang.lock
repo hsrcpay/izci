@@ -46,8 +46,8 @@ source = "https://github.com/hasirciogluhq/xl-log.git"
 
 [[package]]
 name = "github.com/hasirciogluhq/xl-otlp"
-version = "v0.2.0"
-commit = "c46605ef02bef9233aba374c6f339f9bb59ec837"
+version = "v0.3.0"
+commit = "04cefae727519782390a0ae9bd1101bf943e3750"
 source = "https://github.com/hasirciogluhq/xl-otlp.git"
 
 [[package]]
@@ -69,6 +69,12 @@ version = "v0.1.0"
 commit = "2efedda30058368c1c7ee123c07549ded31f32a0"
 source = "https://github.com/hasirciogluhq/xl-signal.git"
 indirect = true
+
+[[package]]
+name = "github.com/hasirciogluhq/xl-sketch"
+version = "v0.1.0"
+commit = "3d562d10d5134be2ba2d737c01dea14d9c354112"
+source = "https://github.com/hasirciogluhq/xl-sketch.git"
 
 [[package]]
 name = "github.com/hasirciogluhq/xl-ulak"
