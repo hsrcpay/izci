@@ -3,4 +3,4 @@
 export const NAME = "izci"
 /// What the environment variables of the settings start with.
 export const ENV_PREFIX = "IZCI_"
-export const VERSION = "0.1.0" // x-release-please-version
+export const VERSION = "0.2.0" // x-release-please-version

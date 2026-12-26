@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0](https://github.com/hsrcpay/izci/compare/v0.1.0...v0.2.0) (2026-12-26)
+
+
+### Features
+
+* dashboard in the browser, built into the program ([#4](https://github.com/hsrcpay/izci/issues/4)) ([61bf1e0](https://github.com/hsrcpay/izci/commit/61bf1e03b7f2aa185382cabde7000999e7fda69a))
+* dashboard users with a password and login sessions ([#3](https://github.com/hsrcpay/izci/issues/3)) ([bcab6ee](https://github.com/hsrcpay/izci/commit/bcab6eef409848b107e38269714b87fdaff6f8c5))
+
 ## 0.1.0 (2026-12-26)
 
 
