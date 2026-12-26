@@ -95,7 +95,7 @@ export class Alerts {
     /// Checks every rule once, unless another server does this turn, and sends what follows from it.
     fn tick(self, ctx: *FiberContext, turn: u64) {
         local state = self.store.state()
-        if state.get().rules.isEmpty() && !self.store.objects.isShared() { return }
+        if state.get().rules.isEmpty() { return }       // the upkeep brings the rules of other servers
         local looked = self.store.freshen(ctx)
         if looked.isErr() {
             // Without what the others stored a check would see too little.

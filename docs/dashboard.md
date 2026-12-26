@@ -7,6 +7,7 @@ The server serves it at `/`. Log in with a username and a password; `docs/api.md
 | Logs | everyone | a stream and a time range, search, levels, volume over time, live tail, one record in full |
 | Traces | everyone | the traces of a time range with their p50 and p95 duration, filters by name, status, duration and span fields; one trace as a waterfall with the attributes of each span and its log lines |
 | Metrics | everyone | one metric over time with the aggregation that fits it (rates, p50, p95, p99), grouped by service or an attribute, filtered by fields; the other metrics as small charts |
+| Alerts | everyone; admins change | rules with their state and last value, what has fired, the channels; a form with a preview of the last hours |
 | API keys | admins | make and revoke |
 | Users | admins | add, change the role, disable, set a new password, delete |
 | Storage | admins | where the data is, its size by stream, the settings of the server |
@@ -28,7 +29,6 @@ then built with; the program does not build without it. `bun run dev` serves the
 
 ## Not built
 
-- Pages for alerts.
 - Sorting traces by duration; the list is in the order of time.
 - An overview page.
 - Fonts other than the Latin ones; other letters use a font of the system.

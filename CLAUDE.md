@@ -1,6 +1,6 @@
 # izci
 
-An observability server in xlang: logs, traces, metrics and a dashboard now, later alerts.
+An observability server in xlang: logs, traces, metrics, alerts and a dashboard.
 
 ## Commits
 
@@ -17,6 +17,7 @@ An observability server in xlang: logs, traces, metrics and a dashboard now, lat
 | `src/store` | the journal, the catalog, the segments; the only one that reads and writes objects | know HTTP or queries |
 | `src/ingest` | bodies to records, and the rules every record goes through | know HTTP |
 | `src/query` | reads a query and runs it on the pieces the store gives | know HTTP |
+| `src/alert` | alert rules, their checks and notifications; the only one that calls out to other servers | know HTTP routes |
 | `src/auth` | API keys, dashboard users, passwords and sessions | know HTTP |
 | `ui` | the dashboard: a TanStack Start single page app with shadcn/ui; its build writes `src/dashboard/`, which is not in git | show sample data; have a page without a server behind it |
 | `src/http` | routes; the only one besides `src/main.xl` that uses xl-web | |
