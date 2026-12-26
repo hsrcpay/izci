@@ -11,8 +11,8 @@ A login to the dashboard (below) works with its cookie instead.
 
 | Scope | Allows |
 |---|---|
-| `ingest` | `/api/v1/ingest`, `/v1/logs`, `/v1/traces` |
-| `query` | `/api/v1/query`, `/api/v1/traces`, `/api/v1/streams`, `/api/v1/tail` |
+| `ingest` | `/api/v1/ingest`, `/v1/logs`, `/v1/traces`, `/v1/metrics` |
+| `query` | `/api/v1/query`, `/api/v1/traces`, `/api/v1/metrics`, `/api/v1/streams`, `/api/v1/tail` |
 | `admin` | everything, also the keys |
 
 A key without a scope or for other streams gets 403, a wrong one 401.
@@ -93,6 +93,31 @@ Every span is one row, at the time it started, so `/api/v1/query` finds spans li
 | `events`, `links` | JSON text of an array |
 
 The attributes of the span are fields under their own names, those of the resource get `resource.` in front. An attribute with the name of
+one of the fields above gets a `_` in front.
+
+## Sending metrics
+
+### `POST /v1/metrics`
+
+An OTLP request as `application/x-protobuf` or `application/json`. The stream is `metrics` without `X-P-Stream`. Every data point is one
+row, at its time, so `/api/v1/query` and the live tail work on points too. A point flagged as having no value is passed over. A point of a
+gauge or sum without a number, of a metric without a name, or of a histogram whose buckets and bounds do not fit is rejected; the answer
+then has `partialSuccess` with `rejectedDataPoints`.
+
+| Field | |
+|---|---|
+| `metric` | the name |
+| `type` | `gauge`, `sum`, `histogram`, `exponential_histogram` or `summary` |
+| `unit`, `description` | |
+| `temporality`, `monotonic` | `delta` or `cumulative`; `true` for a sum that only grows |
+| `series` | 16 hex digits, the same for the points that have one metric, resource, scope and attributes |
+| `start_ns` | when a cumulative series started counting |
+| `value` | of a gauge or sum |
+| `count`, `sum`, `min`, `max` | of a histogram or summary |
+| `buckets`, `quantiles`, `exemplars` | JSON text |
+| `service`, `scope` | as for spans |
+
+The attributes of the point are fields under their own names, those of the resource get `resource.` in front. An attribute with the name of
 one of the fields above gets a `_` in front.
 
 ## Queries
@@ -182,6 +207,52 @@ faster.
 A span has `offset_ms`, how long after the first span it started, and the fields of its row. 404 means that no span has this id. After 5000
 spans the answer stops and `more` is true. The logs of a trace are a query of their stream with a filter on `trace_id`.
 
+### `GET /api/v1/metrics?stream=<name>&from=<time>&to=<time>`
+
+The metrics that have points in the range. `stream` is `metrics`, `to` now and `from` 24 hours before `to` when missing.
+
+```json
+{"metrics":[{"name":"http.server.request.duration","type":"histogram","unit":"ms","description":"Time to answer",
+             "temporality":"cumulative","services":["api","vault"]}],
+ "partial":false,"scannedRows":81920,"scannedBytes":1048576,"tookMs":9}
+```
+
+### `POST /api/v1/metrics`
+
+The values of one metric over time.
+
+| Member | |
+|---|---|
+| `metric`, `from`, `to` | required |
+| `stream` | `metrics` when missing |
+| `filters` | as above, on the fields of the points |
+| `groupBy` | up to 3 fields; one line for each set of values |
+| `interval` | as above; a sixtieth of the range when missing |
+| `agg` | see below |
+| `limit` | lines at most: 20 when missing, 100 at most; those with the most points come first |
+
+| The metric is | `agg`, the first one when missing |
+|---|---|
+| a gauge | `avg`, `min`, `max`, `sum` (the last value of each series, added up), `count`, `p50`, `p95`, `p99` |
+| a cumulative sum that goes up and down | `sum`, and the others of a gauge |
+| a counter: a delta sum or one that only grows | `increase`, `rate` (per second) |
+| a histogram | `avg`, `count`, `rate` (values per second), `sum`, `min`, `max` (delta only), `p50`, `p95`, `p99` |
+| a summary | `avg`, `count`, `rate`, `sum`, `p50`, `p95`, `p99` (what the sender worked out, averaged; only those it sent) |
+
+Of a cumulative series each point counts for what came since the point before. A new `start_ns` or a number that went down means that the
+series started again. Points up to 15 minutes before `from` are read for the comparison; the first point of a series counts in full when
+the series started within that time. Percentiles of histograms take the values of a bucket as spread evenly over it, and those above the
+last bound as the last bound, or for delta points as far as `max`; they are within 1% of that.
+
+```json
+{"metric":"http.server.request.duration","type":"histogram","unit":"ms","agg":"p95","intervalSeconds":60,
+ "series":[{"by":{"service":"api"},"points":[{"time":"2026-12-26T10:00:00.000Z","value":412.5}]}],
+ "more":false,"partial":false,"scannedRows":81920,"scannedBytes":1048576,"tookMs":9}
+```
+
+An interval without points is left out. `partial` is also true when the query met more than 500000 points or 10000 series. An `agg` that
+does not fit the metric is 400.
+
 ### `GET /api/v1/streams`
 
 `{"streams":[{"name":"web","rows":500,"bytes":20312,"first":"...","last":"..."}]}`
@@ -198,5 +269,6 @@ came in through the server that is asked.
 
 ## Not built
 
-- Metrics and alerts.
-- Deleting a stream, percentiles, regular expressions, SQL.
+- Alerts.
+- Deleting a stream, percentiles in `/api/v1/query`, regular expressions, SQL.
+- A limit on the number of series of a stream when points come in.

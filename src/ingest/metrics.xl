@@ -1,0 +1,349 @@
+// Turns the data points of an OTLP request into rows, one for each point. A row names its series, the points that have the same
+// metric, resource, scope and attributes, so that a query can follow one series from point to point.
+from "std" import String, Vec, Option, JsonWriter, format
+from "github.com/hasirciogluhq/xl-column" import Value
+from "github.com/hasirciogluhq/xl-otlp" import ExportMetricsServiceRequest, KeyValue, Resource, Metric, MetricData, Temporality, Number, Exemplar, NumberDataPoint, HistogramDataPoint, ExponentialHistogramDataPoint, SummaryDataPoint, Buckets, attribute
+from "../row/row" import Row, rowAt, SERVICE, SPAN_ID, TRACE_ID
+from "../row/time" import formatTime
+from "../row/writer" import putJson
+from "intake" import Intake, REDACTED
+from "otlp" import SERVICE_NAME, hexOf, put, putResource, writeJson
+
+export const METRIC = "metric"
+export const TYPE = "type"
+export const UNIT = "unit"
+export const TEMPORALITY = "temporality"
+export const MONOTONIC = "monotonic"
+export const SERIES = "series"
+export const START = "start_ns"
+export const VALUE = "value"
+export const COUNT = "count"
+export const SUM = "sum"
+export const MIN = "min"
+export const MAX = "max"
+export const BUCKETS = "buckets"
+export const QUANTILES = "quantiles"
+
+/// The fields a point row has on its own. An attribute of the same name gets `_` in front.
+const OWN: [str; 17] = [METRIC, TYPE, UNIT, "description", TEMPORALITY, MONOTONIC, SERIES, START, VALUE, COUNT, SUM, MIN, MAX, BUCKETS,
+    QUANTILES, "exemplars", SERVICE]
+
+/// What the points of one metric share.
+struct Origin {
+    resource: *Resource
+    scope: *String
+    metric: *Metric
+}
+
+export fn takeMetrics(metrics: *ExportMetricsServiceRequest, into: *Intake) {
+    for r in metrics.resourceMetrics {
+        for s in r.scopeMetrics {
+            for metric in s.metrics {
+                local from_ = Origin { resource: &r.resource, scope: &s.scope.name, metric: metric }
+                if metric.name.length() == 0 {
+                    for i in 0..metric.pointCount() { into.reject(String("a metric needs a name")) }
+                    continue
+                }
+                takeMetric(&from_, into)
+            }
+        }
+    }
+}
+
+fn takeMetric(origin: *Origin, into: *Intake) {
+    switch origin.metric.data {
+        case MetricData.None { }
+        case MetricData.Gauge(g) {
+            for p in g.dataPoints { takeNumber(origin, "gauge", Temporality.Unspecified, false, p, into) }
+        }
+        case MetricData.Sum(s) {
+            local temporality = s.temporality()
+            local monotonic = s.isMonotonic
+            for p in s.dataPoints { takeNumber(origin, "sum", temporality, monotonic, p, into) }
+        }
+        case MetricData.Histogram(h) {
+            local temporality = h.temporality()
+            for p in h.dataPoints { takeHistogram(origin, temporality, p, into) }
+        }
+        case MetricData.ExponentialHistogram(h) {
+            local temporality = h.temporality()
+            for p in h.dataPoints { takeExponential(origin, temporality, p, into) }
+        }
+        case MetricData.Summary(s) {
+            for p in s.dataPoints { takeSummary(origin, p, into) }
+        }
+    }
+}
+
+/// A row with the fields that say which series a point belongs to.
+fn rowOf(origin: *Origin, kind: str, attributes: *Vec<KeyValue>, time: u64, start: u64, into: *Intake) -> Row {
+    local row = rowAt(time == 0 || time > 9223372036854775807 ? into.now : time as i64)
+    row.putText(METRIC, &origin.metric.name)
+    row.putText(TYPE, &String(kind))
+    if origin.metric.unit.length() > 0 { row.putText(UNIT, &origin.metric.unit) }
+    local service = attribute(&origin.resource.attributes, SERVICE_NAME)
+    if service != nil { put(&row, String(SERVICE), service, 32) }
+    if origin.scope.length() > 0 { row.putText("scope", origin.scope) }
+    for a in *attributes {
+        local name = a.key.clone()
+        for own in OWN { if a.key.equals(*own) { name = format("_{}", &a.key) } }
+        put(&row, name, &a.value.value, 0)
+    }
+    putResource(&row, origin.resource)
+    local series = seriesOf(&row, into)
+    row.putText(SERIES, &series)
+    if origin.metric.description.length() > 0 { row.putText("description", &origin.metric.description) }
+    if start != 0 && start <= 9223372036854775807 { row.put(START, Value.Int(start as i64)) }
+    return row
+}
+
+/// FNV-1a over the names and values in the order of the names, as 16 hex digits. A secret value does not go into it.
+fn seriesOf(row: *Row, into: *Intake) -> String {
+    local parts = Vec<String>()
+    for f in row.fields {
+        local w = JsonWriter()
+        w.beginArray()
+        w.valueString(f.name.asStr())
+        if into.isSecret(f.name.asStr()) { w.valueString(REDACTED) } else { putJson(&w, &f.value) }
+        w.endArray()
+        parts.push(w.out.clone())
+    }
+    parts.sortBy(byText)
+    local hash: u64 = 0xcbf29ce484222325
+    for p in parts {
+        for c in p.asStr() { hash = (hash ^ c as u64) * 0x100000001b3 }
+    }
+    local out = String()
+    local digits = "0123456789abcdef"
+    for i in 0..16 { out.append(digits[((hash >> (60 - i * 4)) & 15) as usize..][..1]) }
+    return out
+}
+
+fn byText(a: *String, b: *String) -> i32 { return a.compare(b.asStr()) }
+
+fn putNumber(row: *Row, name: str, x: Value) { row.put(name, x) }
+
+fn putTemporality(row: *Row, t: Temporality) {
+    if t == Temporality.Delta { row.putText(TEMPORALITY, &String("delta")) }
+    else if t == Temporality.Cumulative { row.putText(TEMPORALITY, &String("cumulative")) }
+}
+
+fn takeNumber(origin: *Origin, kind: str, temporality: Temporality, monotonic: bool, p: *NumberDataPoint, into: *Intake) {
+    if !p.recorded() { return }
+    local value = Value.Int(0)
+    switch p.value {
+        case Number.None {
+            into.reject(String("a point needs a value"))
+            return
+        }
+        case Number.Int(n) { value = Value.Int(n) }
+        case Number.Double(x) { value = Value.Float(x) }
+    }
+    local row = rowOf(origin, kind, &p.attributes, p.timeUnixNano, p.startTimeUnixNano, into)
+    putTemporality(&row, temporality)
+    if monotonic { row.put(MONOTONIC, Value.Bool(true)) }
+    row.put(VALUE, value)
+    putExemplars(&row, &p.exemplars, into)
+    into.add(row)
+}
+
+fn takeHistogram(origin: *Origin, temporality: Temporality, p: *HistogramDataPoint, into: *Intake) {
+    if !p.recorded() { return }
+    local buckets = p.bucketCounts.length()
+    if buckets != 0 && buckets != p.explicitBounds.length() + 1 {
+        into.reject(String("a histogram needs one bucket more than it has bounds"))
+        return
+    }
+    for i in 1..p.explicitBounds.length() {
+        if !(*p.explicitBounds.get(i) > *p.explicitBounds.get(i - 1)) {
+            into.reject(String("the bounds of a histogram must grow"))
+            return
+        }
+    }
+    local row = rowOf(origin, "histogram", &p.attributes, p.timeUnixNano, p.startTimeUnixNano, into)
+    putTemporality(&row, temporality)
+    putTotals(&row, p.count, p.sum, p.min, p.max)
+    if buckets != 0 {
+        local w = JsonWriter()
+        w.beginObject()
+        w.key("bounds")
+        w.beginArray()
+        for b in p.explicitBounds { putJson(&w, &Value.Float(*b)) }
+        w.endArray()
+        writeCounts(&w, "counts", &p.bucketCounts)
+        w.endObject()
+        row.putText(BUCKETS, &w.out)
+    }
+    putExemplars(&row, &p.exemplars, into)
+    into.add(row)
+}
+
+fn takeExponential(origin: *Origin, temporality: Temporality, p: *ExponentialHistogramDataPoint, into: *Intake) {
+    if !p.recorded() { return }
+    if p.scale < -10 || p.scale > 20 {
+        into.reject(String("the scale of an exponential histogram must be -10 to 20"))
+        return
+    }
+    local row = rowOf(origin, "exponential_histogram", &p.attributes, p.timeUnixNano, p.startTimeUnixNano, into)
+    putTemporality(&row, temporality)
+    putTotals(&row, p.count, p.sum, p.min, p.max)
+    local w = JsonWriter()
+    w.beginObject()
+    w.key("scale")
+    w.valueInt(p.scale as i64)
+    w.key("zero")
+    w.valueInt(p.zeroCount as i64)
+    writeSide(&w, "positive", &p.positive)
+    writeSide(&w, "negative", &p.negative)
+    w.endObject()
+    row.putText(BUCKETS, &w.out)
+    putExemplars(&row, &p.exemplars, into)
+    into.add(row)
+}
+
+fn takeSummary(origin: *Origin, p: *SummaryDataPoint, into: *Intake) {
+    if !p.recorded() { return }
+    local row = rowOf(origin, "summary", &p.attributes, p.timeUnixNano, p.startTimeUnixNano, into)
+    putTotals(&row, p.count, Option.Some(p.sum), Option.None, Option.None)
+    if !p.quantileValues.isEmpty() {
+        local w = JsonWriter()
+        w.beginArray()
+        for q in p.quantileValues {
+            w.beginArray()
+            putJson(&w, &Value.Float(q.quantile))
+            putJson(&w, &Value.Float(q.value))
+            w.endArray()
+        }
+        w.endArray()
+        row.putText(QUANTILES, &w.out)
+    }
+    into.add(row)
+}
+
+fn putTotals(row: *Row, count: u64, sum: Option<f64>, min: Option<f64>, max: Option<f64>) {
+    row.put(COUNT, Value.Int(count as i64))
+    switch sum { case Option.Some(x) { row.put(SUM, Value.Float(x)) } case Option.None { } }
+    switch min { case Option.Some(x) { row.put(MIN, Value.Float(x)) } case Option.None { } }
+    switch max { case Option.Some(x) { row.put(MAX, Value.Float(x)) } case Option.None { } }
+}
+
+fn writeCounts(w: *JsonWriter, key: str, counts: *Vec<u64>) {
+    w.key(key)
+    w.beginArray()
+    for c in *counts { w.valueInt(*c as i64) }
+    w.endArray()
+}
+
+fn writeSide(w: *JsonWriter, key: str, side: *Buckets) {
+    if side.bucketCounts.isEmpty() { return }
+    w.key(key)
+    w.beginObject()
+    w.key("offset")
+    w.valueInt(side.offset as i64)
+    writeCounts(w, "counts", &side.bucketCounts)
+    w.endObject()
+}
+
+/// `[{"time":..,"value":..,"trace_id":..,"span_id":..,"attributes":{..}}]`
+fn putExemplars(row: *Row, exemplars: *Vec<Exemplar>, into: *Intake) {
+    if exemplars.isEmpty() { return }
+    local w = JsonWriter()
+    w.beginArray()
+    for e in *exemplars {
+        w.beginObject()
+        w.key("time")
+        w.valueString(formatTime(e.timeUnixNano > 9223372036854775807 ? into.now : e.timeUnixNano as i64).asStr())
+        switch e.value {
+            case Number.None { }
+            case Number.Int(n) {
+                w.key("value")
+                w.valueInt(n)
+            }
+            case Number.Double(x) {
+                w.key("value")
+                putJson(&w, &Value.Float(x))
+            }
+        }
+        if e.traceId.length() > 0 {
+            w.key(TRACE_ID)
+            w.valueString(hexOf(&e.traceId).asStr())
+        }
+        if e.spanId.length() > 0 {
+            w.key(SPAN_ID)
+            w.valueString(hexOf(&e.spanId).asStr())
+        }
+        if !e.filteredAttributes.isEmpty() {
+            w.key("attributes")
+            w.beginObject()
+            for a in e.filteredAttributes {
+                w.key(a.key.asStr())
+                if into.isSecret(a.key.asStr()) { w.valueString(REDACTED) } else { writeJson(&w, &a.value.value) }
+            }
+            w.endObject()
+        }
+        w.endObject()
+    }
+    w.endArray()
+    row.putText("exemplars", &w.out)
+}
+
+#if test
+from "std" import assert
+from "github.com/hasirciogluhq/xl-otlp" import Encoding, readMetrics
+from "intake" import testRules
+
+/// The rows that these metrics give, each as its fields.
+fn read(metrics: str) -> Vec<String> {
+    local body = String("{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"api\"}}]},\"scopeMetrics\":[{\"metrics\":[")
+    body.append(metrics)
+    body.append("]}]}]}")
+    local request = readMetrics(&body, Encoding.Json).unwrap()
+    local rules = testRules()
+    rules.retentionDays = 0
+    local intake = Intake(&rules, 5000)
+    takeMetrics(&request, &intake)
+    local out = Vec<String>()
+    for row in intake.rows {
+        local w = JsonWriter()
+        w.beginObject()
+        for f in row.fields {
+            w.key(f.name.asStr())
+            putJson(&w, &f.value)
+        }
+        w.endObject()
+        out.push(w.out.clone())
+    }
+    if intake.rejected > 0 { out.push(format("{} rejected", intake.rejected)) }
+    return out
+}
+
+fn seriesIn(row: *String) -> String {
+    local at = row.find("\"series\":\"") as usize
+    return row.slice(at + 10, 16)
+}
+
+@test fn aPointBecomesARow() {
+    local rows = read("{\"name\":\"m\",\"unit\":\"By\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[{\"asInt\":\"5\",\"startTimeUnixNano\":\"10\",\"attributes\":[{\"key\":\"value\",\"value\":{\"stringValue\":\"v\"}},{\"key\":\"a\",\"value\":{\"intValue\":\"1\"}}]}]}}")
+    local row = rows.get(0)
+    assert!(row.startsWith("{\"metric\":\"m\",\"type\":\"sum\",\"unit\":\"By\",\"service\":\"api\",\"_value\":\"v\",\"a\":1,\"series\":\""))
+    assert!(row.endsWith("\"start_ns\":10,\"temporality\":\"cumulative\",\"monotonic\":true,\"value\":5}"))
+}
+
+@test fn aSeriesIsTheSameInAnyOrderOfItsAttributes() {
+    local one = "{\"key\":\"a\",\"value\":{\"stringValue\":\"1\"}}"
+    local two = "{\"key\":\"b\",\"value\":{\"stringValue\":\"2\"}}"
+    local rows = read(format("{{\"name\":\"m\",\"gauge\":{{\"dataPoints\":[{{\"asDouble\":1,\"attributes\":[{},{}]}},{{\"asDouble\":9,\"attributes\":[{},{}]}},{{\"asDouble\":1,\"attributes\":[{}]}}]}}}}", one, two, two, one, one).asStr())
+    assert!(seriesIn(rows.get(0)).equals(&seriesIn(rows.get(1))) && !seriesIn(rows.get(0)).equals(&seriesIn(rows.get(2))))
+}
+
+@test fn histogramsKeepTheirBuckets() {
+    local rows = read("{\"name\":\"h\",\"histogram\":{\"aggregationTemporality\":1,\"dataPoints\":[{\"count\":\"3\",\"sum\":4.5,\"bucketCounts\":[\"1\",\"2\"],\"explicitBounds\":[0.5]},{\"count\":\"1\",\"bucketCounts\":[\"1\"],\"explicitBounds\":[1]}]}}")
+    assert!(rows.get(0).contains("\"temporality\":\"delta\",\"count\":3,\"sum\":4.5,\"buckets\":\"{\\\"bounds\\\":[0.5],\\\"counts\\\":[1,2]}\""))
+    assert!(rows.get(1).equals("1 rejected"))
+}
+
+@test fn whatHasNoNameOrNoValueIsRejected() {
+    local rows = read("{\"gauge\":{\"dataPoints\":[{\"asDouble\":1}]}},{\"name\":\"m\",\"gauge\":{\"dataPoints\":[{},{\"flags\":1}]}}")
+    assert!(rows.length() == 1 && rows.get(0).equals("2 rejected"))
+}
+#endif

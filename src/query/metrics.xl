@@ -1,0 +1,1169 @@
+// The metrics of a stream and their values over time, made from the rows of data points. The points of one series (the column
+// `series`) are followed from one to the next, so that a counter that only grows gives what it grew by. Each series belongs to one
+// group, by the fields the query names; the numbers of a group and an interval come from all its series.
+from "std" import String, Vec, Option, Result, HashMap, JsonWriter, format, sysClockNanos, assert, toF64
+from "std/math" import exp, ln
+from "github.com/hasirciogluhq/xl-column" import Value
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-sketch" import Sketch
+from "../json" import JsonReader, RawJson, decode, jsonable
+from "../ingest/intake" import isStreamName
+from "../ingest/metrics" import METRIC, TYPE, UNIT, TEMPORALITY, MONOTONIC, SERIES, START, VALUE, COUNT, SUM, MIN, MAX, BUCKETS, QUANTILES
+from "../row/row" import SERVICE
+from "../row/time" import SECOND, bucketOf, formatTime
+from "../row/writer" import putJson
+from "../store/index" import Store, StoreError
+from "groups" import Codes, Numbers, codesOf, numbersOf
+from "index" import scanInto
+from "query" import Aggregate, Filter, FilterBody, Function, Query, filtersOf, timeIn, widthOf, MAX_BUCKETS
+from "rowgroup" import RowGroup
+from "sink" import Sink
+
+/// Points and series that one query keeps in memory at most; the answer is partial beyond that.
+const MAX_POINTS = 500000
+const MAX_SERIES = 10000
+const DEFAULT_GROUPS = 20
+const MOST_GROUPS = 100
+const MAX_GROUP_FIELDS = 3
+/// Names that one list of metrics holds at most.
+const MAX_NAMES = 2000
+/// Points this long before the time range are read too: the first point of the range is compared with the one before it.
+const MARGIN: i64 = 900000000000
+/// The intervals of a query without one.
+const DEFAULT_STEPS = 60
+const ACCURACY = 0.01
+
+export enum Agg { Default, Average, Min, Max, Sum, Count, Increase, Rate, P50, P95, P99 }
+
+export class MetricQuery {
+    stream: String
+    metric: String
+    first: i64                  // both included
+    last: i64
+    scan: Query                 // the rows to read: those of the metric, from a margin before `first` on
+    groupBy: Vec<String>
+    interval: i64
+    agg: Agg
+    limit: usize                // of groups
+}
+
+@jsonable
+class MetricBody {
+    stream: Option<String>
+    metric: String
+    @rename("from") start: RawJson
+    @rename("to") end: RawJson
+    @optional filters: Vec<FilterBody>
+    @optional groupBy: Vec<String>
+    interval: Option<String>
+    agg: Option<String>
+    limit: Option<u32>
+}
+
+fn aggOf(name: *String) -> Option<Agg> {
+    if name.equals("avg") { return Option.Some(Agg.Average) }
+    if name.equals("min") { return Option.Some(Agg.Min) }
+    if name.equals("max") { return Option.Some(Agg.Max) }
+    if name.equals("sum") { return Option.Some(Agg.Sum) }
+    if name.equals("count") { return Option.Some(Agg.Count) }
+    if name.equals("increase") { return Option.Some(Agg.Increase) }
+    if name.equals("rate") { return Option.Some(Agg.Rate) }
+    if name.equals("p50") { return Option.Some(Agg.P50) }
+    if name.equals("p95") { return Option.Some(Agg.P95) }
+    if name.equals("p99") { return Option.Some(Agg.P99) }
+    return Option.None
+}
+
+fn aggName(a: Agg) -> str {
+    switch a {
+        case Agg.Default { return "" }
+        case Agg.Average { return "avg" }
+        case Agg.Min { return "min" }
+        case Agg.Max { return "max" }
+        case Agg.Sum { return "sum" }
+        case Agg.Count { return "count" }
+        case Agg.Increase { return "increase" }
+        case Agg.Rate { return "rate" }
+        case Agg.P50 { return "p50" }
+        case Agg.P95 { return "p95" }
+        case Agg.P99 { return "p99" }
+    }
+}
+
+/// The share of a percentile; 0 for the other aggregations.
+fn shareOf(a: Agg) -> f64 {
+    switch a {
+        case Agg.P50 { return 0.5 }
+        case Agg.P95 { return 0.95 }
+        case Agg.P99 { return 0.99 }
+        default { return 0.0 }
+    }
+}
+
+/// Reads a query for the values of a metric, or says what is wrong with it. `stream` is used when it names none.
+export fn parseMetricQuery(text: *String, stream: str) -> Result<MetricQuery, String> {
+    local body = decode<MetricBody>(text.asStr())?
+    local q = MetricQuery()
+    q.stream = String(stream)
+    switch body.stream { case Option.Some(s) { q.stream = s.clone() } case Option.None { } }
+    if !isStreamName(&q.stream) { return Result.Err(String("stream: not a name of a stream")) }
+    if body.metric.length() == 0 { return Result.Err(String("metric: is empty")) }
+    q.metric = body.metric.clone()
+    q.first = timeIn(&body.start, "from")?
+    local end = timeIn(&body.end, "to")?
+    if end <= q.first { return Result.Err(String("to: must be later than `from`")) }
+    q.last = end - 1
+    q.scan = Query()
+    q.scan.stream = q.stream.clone()
+    q.scan.first = q.first > MARGIN ? q.first - MARGIN : 0
+    q.scan.last = q.last
+    local name = JsonWriter()
+    name.valueString(q.metric.asStr())
+    body.filters.push(FilterBody { field: String(METRIC), op: String("eq"), value: RawJson(name.out.clone()) })
+    q.scan.filters = filtersOf(&body.filters)?
+    if body.groupBy.length() > MAX_GROUP_FIELDS { return Result.Err(format("groupBy: more than {} fields", MAX_GROUP_FIELDS)) }
+    q.groupBy = Vec<String>()
+    for name in body.groupBy { q.groupBy.push(name.clone()) }
+    switch body.interval {
+        case Option.Some(t) {
+            q.interval = widthOf(&t)
+            if q.interval == 0 { return Result.Err(String("interval: must be a number with s, m, h or d, such as 5m")) }
+        }
+        case Option.None { q.interval = ((q.last - q.first) / DEFAULT_STEPS / SECOND + 1) * SECOND }
+    }
+    if (q.last - q.first) / q.interval >= MAX_BUCKETS { return Result.Err(format("interval: more than {} buckets", MAX_BUCKETS)) }
+    q.agg = Agg.Default
+    switch body.agg {
+        case Option.Some(name) {
+            switch aggOf(&name) {
+                case Option.Some(a) { q.agg = a }
+                case Option.None { return Result.Err(String("agg: must be avg, min, max, sum, count, increase, rate, p50, p95 or p99")) }
+            }
+        }
+        case Option.None { }
+    }
+    q.limit = body.limit.unwrapOr(DEFAULT_GROUPS) as usize
+    if q.limit == 0 || q.limit > MOST_GROUPS { return Result.Err(format("limit: must be 1 to {}", MOST_GROUPS)) }
+    return Result.Ok(q)
+}
+
+/// One data point as a query needs it.
+struct Point {
+    time: i64
+    start: i64                  // 0 without one
+    value: Option<f64>
+    count: f64
+    sum: Option<f64>
+    min: Option<f64>
+    max: Option<f64>
+    shape: String               // the buckets of a histogram or the quantiles of a summary, as JSON
+}
+
+struct Series {
+    id: String
+    by: Vec<Option<String>>
+    kind: String
+    unit: String
+    delta: bool
+    monotonic: bool
+    newest: i64
+    points: Vec<Point>
+}
+
+/// Gathers the points of the series of one metric.
+class PointSink {
+    query: *MetricQuery
+    all: Vec<Series>
+    at: HashMap<String, usize>
+    points: usize
+    overflow: bool
+
+    fn init(self, query: *MetricQuery) {
+        self.query = query
+        self.all = Vec<Series>()
+        self.at = HashMap<String, usize>()
+        self.points = 0
+        self.overflow = false
+    }
+}
+
+fn copied(v: *Option<String>) -> Option<String> {
+    switch *v {
+        case Option.Some(t) { return Option.Some(t.clone()) }
+        case Option.None { return Option.None }
+    }
+}
+
+/// The text of a field in each row, `None` without one.
+fn textsOf(g: *RowGroup, name: *String, mask: *Vec<bool>) -> Result<Vec<Option<String>>, StoreError> {
+    local codes = codesOf(g, name, mask)?
+    local out = Vec<Option<String>>()
+    for row in 0..g.rows {
+        local code = *codes.of.get(row)
+        out.push(code == 0 ? Option.None : Option.Some(codes.texts.get(code as usize - 1).clone()))
+    }
+    return Result.Ok(out)
+}
+
+fn textsNamed(g: *RowGroup, name: str, mask: *Vec<bool>) -> Result<Vec<Option<String>>, StoreError> {
+    local field = String(name)
+    return textsOf(g, &field, mask)
+}
+
+fn numbersNamed(g: *RowGroup, name: str) -> Result<Numbers, StoreError> {
+    local a = Aggregate { function: Function.Sum, field: String(name) }
+    return numbersOf(g, &a)
+}
+
+fn numberAt(n: *Numbers, row: usize) -> Option<f64> { return *n.has.get(row) ? Option.Some(*n.of.get(row)) : Option.None }
+
+fn textAt(texts: *Vec<Option<String>>, row: usize) -> String {
+    switch *texts.get(row) {
+        case Option.Some(t) { return t.clone() }
+        case Option.None { return String() }
+    }
+}
+
+impl Sink for PointSink {
+    fn wants(self, first: i64, last: i64) -> bool { return true }
+
+    fn take(self, g: *RowGroup, piece: usize, mask: *Vec<bool>) -> Result<bool, StoreError> {
+        // All columns are read before the first point is added: a read may wait, and other pieces are read meanwhile.
+        local ids = textsNamed(g, SERIES, mask)?
+        local kinds = textsNamed(g, TYPE, mask)?
+        local units = textsNamed(g, UNIT, mask)?
+        local temporalities = textsNamed(g, TEMPORALITY, mask)?
+        local monotonics = textsNamed(g, MONOTONIC, mask)?
+        local histograms = textsNamed(g, BUCKETS, mask)?
+        local quantiles = textsNamed(g, QUANTILES, mask)?
+        local starts = numbersNamed(g, START)?
+        local values = numbersNamed(g, VALUE)?
+        local counts = numbersNamed(g, COUNT)?
+        local sums = numbersNamed(g, SUM)?
+        local mins = numbersNamed(g, MIN)?
+        local maxes = numbersNamed(g, MAX)?
+        local groups = Vec<Vec<Option<String>>>()
+        for name in self.query.groupBy { groups.push(textsOf(g, name, mask)?) }
+        local times = g.times()?.ints()
+        for row in 0..g.rows {
+            if !*mask.get(row) || ids.get(row).isNone() { continue }
+            if self.points == MAX_POINTS {
+                self.overflow = true
+                break
+            }
+            local id = textAt(&ids, row)
+            local i: usize = 0
+            switch self.at.get(id.clone()) {
+                case Option.Some(n) { i = *n }
+                case Option.None {
+                    if self.all.length() == MAX_SERIES {
+                        self.overflow = true
+                        continue
+                    }
+                    local s = Series { id: id.clone(), by: Vec<Option<String>>(), kind: String(), unit: String(), delta: false,
+                        monotonic: false, newest: 0, points: Vec<Point>() }
+                    for k in 0..groups.length() { s.by.push(copied(groups.get(k).get(row))) }
+                    i = self.all.length()
+                    self.all.push(s)
+                    self.at.put(id, i)
+                }
+            }
+            local s = self.all.get(i)
+            if s.points.isEmpty() || times[row] >= s.newest {
+                s.newest = times[row]
+                s.kind = textAt(&kinds, row)
+                s.unit = textAt(&units, row)
+                s.delta = textAt(&temporalities, row).equals("delta")
+                s.monotonic = textAt(&monotonics, row).equals("true")
+            }
+            local shape = textAt(&histograms, row)
+            if shape.length() == 0 { shape = textAt(&quantiles, row) }
+            s.points.push(Point {
+                time: times[row], start: *starts.has.get(row) ? *starts.of.get(row) as i64 : 0,
+                value: numberAt(&values, row), count: *counts.has.get(row) ? *counts.of.get(row) : 0.0,
+                sum: numberAt(&sums, row), min: numberAt(&mins, row), max: numberAt(&maxes, row), shape: shape
+            })
+            self.points++
+        }
+        return Result.Ok(true)
+    }
+}
+
+// ---- histograms ----
+
+/// The counts of the buckets of one point. With `scale` they are those of an exponential histogram.
+class Buckets {
+    exponential: bool
+    bounds: Vec<f64>
+    counts: Vec<f64>
+    scale: i64
+    zero: f64
+    positive: HashMap<String, f64>      // by the number of the bucket, as text
+    negative: HashMap<String, f64>
+
+    fn init(self) {
+        self.exponential = false
+        self.bounds = Vec<f64>()
+        self.counts = Vec<f64>()
+        self.scale = 0
+        self.zero = 0.0
+        self.positive = HashMap<String, f64>()
+        self.negative = HashMap<String, f64>()
+    }
+}
+
+/// One sign of an exponential histogram: the number of the first bucket and the counts.
+class Side {
+    offset: i64
+    counts: Vec<f64>
+
+    fn init(self) {
+        self.offset = 0
+        self.counts = Vec<f64>()
+    }
+}
+
+fn readNumber(r: *JsonReader) -> f64 {
+    local word = String(r.raw())
+    local x: f64 = 0.0
+    return toF64(&word, &x) ? x : 0.0
+}
+
+fn readNumbers(r: *JsonReader, out: *Vec<f64>) {
+    r.beginArray()
+    while r.nextElement() { out.push(readNumber(r)) }
+}
+
+fn readSide(r: *JsonReader, out: *Side) {
+    r.beginObject()
+    while r.nextMember() {
+        if r.name.equals("offset") { out.offset = readNumber(r) as i64 }
+        else if r.name.equals("counts") { readNumbers(r, &out.counts) }
+        else { r.skip() }
+    }
+}
+
+/// The number of a bucket at a scale that is `shift` smaller: two buckets become one for each step.
+fn scaledDown(index: i64, shift: i64) -> i64 { return index >> shift }
+
+/// What `takeHistogram` or `takeExponential` wrote.
+struct Shape {
+    exponential: bool
+    bounds: Vec<f64>
+    counts: Vec<f64>
+    scale: i64
+    zero: f64
+    positive: Side
+    negative: Side
+}
+
+fn shapeOf(text: *String) -> Shape {
+    local s = Shape { exponential: false, bounds: Vec<f64>(), counts: Vec<f64>(), scale: 0, zero: 0.0, positive: Side(), negative: Side() }
+    if text.length() == 0 { return s }
+    local r = JsonReader(text.asStr())
+    r.beginObject()
+    while r.nextMember() {
+        if r.name.equals("bounds") { readNumbers(&r, &s.bounds) }
+        else if r.name.equals("counts") { readNumbers(&r, &s.counts) }
+        else if r.name.equals("scale") {
+            s.scale = readNumber(&r) as i64
+            s.exponential = true
+        } else if r.name.equals("zero") { s.zero = readNumber(&r) }
+        else if r.name.equals("positive") { readSide(&r, &s.positive) }
+        else if r.name.equals("negative") { readSide(&r, &s.negative) }
+        else { r.skip() }
+    }
+    return s
+}
+
+/// A part of the values of a histogram: `count` of them between `lower` and `upper`.
+struct Span { lower: f64, upper: f64, count: f64 }
+
+/// The bounds of bucket `index` of an exponential histogram, without a sign.
+fn boundsAt(scale: i64, index: i64) -> (f64, f64) {
+    local width = ln(2.0)
+    local s = scale
+    while s > 0 {
+        width /= 2.0
+        s--
+    }
+    while s < 0 {
+        width *= 2.0
+        s++
+    }
+    return (exp(index as f64 * width), exp((index + 1) as f64 * width))
+}
+
+/// What a side of `now` holds beyond `before`, both brought to `scale`. False when a count went down.
+fn sideSince(out: *Vec<Span>, now: *Side, nowScale: i64, before: *Side, beforeScale: i64, scale: i64, sign: f64) -> bool {
+    if now.counts.isEmpty() && before.counts.isEmpty() { return true }
+    local shift = nowScale - scale
+    local shiftBefore = beforeScale - scale
+    local low: i64 = 9223372036854775807
+    local high: i64 = -9223372036854775807
+    if !now.counts.isEmpty() {
+        low = scaledDown(now.offset, shift)
+        high = scaledDown(now.offset + now.counts.length() as i64 - 1, shift)
+    }
+    if !before.counts.isEmpty() {
+        local a = scaledDown(before.offset, shiftBefore)
+        local b = scaledDown(before.offset + before.counts.length() as i64 - 1, shiftBefore)
+        if a < low { low = a }
+        if b > high { high = b }
+    }
+    // Numbers that far apart are no histogram of anything.
+    if high - low > 100000 { return false }
+    local counts = Vec<f64>()
+    for i in low..high + 1 { counts.push(0.0) }
+    for i in 0..now.counts.length() {
+        local at = (scaledDown(now.offset + i as i64, shift) - low) as usize
+        counts.set(at, *counts.get(at) + *now.counts.get(i))
+    }
+    for i in 0..before.counts.length() {
+        local at = (scaledDown(before.offset + i as i64, shiftBefore) - low) as usize
+        counts.set(at, *counts.get(at) - *before.counts.get(i))
+    }
+    for i in 0..counts.length() {
+        local c = *counts.get(i)
+        if c < 0.0 { return false }
+        if c == 0.0 { continue }
+        local (a, b) = boundsAt(scale, low + i as i64)
+        out.push(sign > 0.0 ? Span { lower: a, upper: b, count: c } : Span { lower: -b, upper: -a, count: c })
+    }
+    return true
+}
+
+/// The values `now` holds beyond `before`, or all of `now` without one. `None` when a count went down or the buckets changed.
+fn spansSince(now: *Shape, before: *Shape, max: Option<f64>) -> Option<Vec<Span>> {
+    local out = Vec<Span>()
+    local nothing = shapeOf(&String())
+    if now.exponential {
+        local old = before == nil || !before.exponential ? &nothing : before
+        local scale = before != nil && before.exponential && before.scale < now.scale ? before.scale : now.scale
+        local oldScale = before != nil && before.exponential ? before.scale : now.scale
+        local zero = now.zero - old.zero
+        if zero < 0.0 { return Option.None }
+        if zero > 0.0 { out.push(Span { lower: 0.0, upper: 0.0, count: zero }) }
+        if !sideSince(&out, &now.positive, now.scale, &old.positive, oldScale, scale, 1.0) { return Option.None }
+        if !sideSince(&out, &now.negative, now.scale, &old.negative, oldScale, scale, -1.0) { return Option.None }
+        return Option.Some(out)
+    }
+    if before != nil {
+        if before.counts.length() != now.counts.length() || before.bounds.length() != now.bounds.length() { return Option.None }
+        for i in 0..now.bounds.length() { if *now.bounds.get(i) != *before.bounds.get(i) { return Option.None } }
+    }
+    local n = now.bounds.length()
+    // Without bounds nothing is known of the values but their number.
+    if n == 0 { return Option.Some(out) }
+    for i in 0..now.counts.length() {
+        local c = *now.counts.get(i) - (before == nil ? 0.0 : *before.counts.get(i))
+        if c < 0.0 { return Option.None }
+        if c == 0.0 { continue }
+        local upper = i < n ? *now.bounds.get(i) : *now.bounds.get(n - 1)
+        local lower = upper
+        if i == 0 { lower = upper > 0.0 ? 0.0 : upper }
+        else if i < n { lower = *now.bounds.get(i - 1) }
+        else {
+            // The last bucket has no bound: its values count as the last one, unless the largest of them is known.
+            switch max { case Option.Some(m) { if m > upper { upper = m } } case Option.None { } }
+        }
+        out.push(Span { lower: lower, upper: upper, count: c })
+    }
+    return Option.Some(out)
+}
+
+// ---- numbers of a group ----
+
+/// What one group has in one interval.
+class Cell {
+    bucket: i64
+    n: f64                      // samples
+    total: f64
+    low: Option<f64>
+    high: Option<f64>
+    count: f64                  // of the values of histograms and summaries
+    sum: f64
+    sketch: Sketch
+
+    fn init(self, bucket: i64) {
+        self.bucket = bucket
+        self.n = 0.0
+        self.total = 0.0
+        self.low = Option.None
+        self.high = Option.None
+        self.count = 0.0
+        self.sum = 0.0
+        self.sketch = Sketch(ACCURACY)
+    }
+
+    fn lower(self, x: f64) {
+        switch self.low { case Option.Some(v) { if x < v { self.low = Option.Some(x) } } case Option.None { self.low = Option.Some(x) } }
+    }
+
+    fn higher(self, x: f64) {
+        switch self.high { case Option.Some(v) { if x > v { self.high = Option.Some(x) } } case Option.None { self.high = Option.Some(x) } }
+    }
+}
+
+struct Group {
+    by: Vec<Option<String>>
+    points: usize
+    cells: Vec<Cell>            // by bucket, filled in no order
+    at: HashMap<String, usize>
+}
+
+fn cellOf(g: *Group, bucket: i64) -> *Cell {
+    local key = format("{}", bucket)
+    switch g.at.get(key.clone()) { case Option.Some(i) { return g.cells.get(*i) } case Option.None { } }
+    g.cells.push(Cell(bucket))
+    g.at.put(key, g.cells.length() - 1)
+    return g.cells.last()
+}
+
+/// What kind of numbers a series gives, which decides what can be asked of it.
+enum Kind { Level, Counter, Distribution, Summary }
+
+fn kindOf(s: *Series) -> Kind {
+    if s.kind.equals("histogram") || s.kind.equals("exponential_histogram") { return Kind.Distribution }
+    if s.kind.equals("summary") { return Kind.Summary }
+    if s.kind.equals("sum") && (s.delta || s.monotonic) { return Kind.Counter }
+    return Kind.Level
+}
+
+fn defaultAgg(kind: Kind, type_: *String) -> Agg {
+    switch kind {
+        case Kind.Level { return type_.equals("sum") ? Agg.Sum : Agg.Average }
+        case Kind.Counter { return Agg.Increase }
+        case Kind.Distribution { return Agg.Average }
+        case Kind.Summary { return Agg.Average }
+    }
+}
+
+fn allows(kind: Kind, a: Agg) -> bool {
+    switch kind {
+        case Kind.Level { return a != Agg.Increase && a != Agg.Rate }
+        case Kind.Counter { return a == Agg.Increase || a == Agg.Rate }
+        case Kind.Distribution { return a != Agg.Increase }
+        case Kind.Summary { return a != Agg.Increase && a != Agg.Min && a != Agg.Max }
+    }
+}
+
+fn allowed(kind: Kind) -> str {
+    switch kind {
+        case Kind.Level { return "avg, min, max, sum, count, p50, p95 or p99" }
+        case Kind.Counter { return "increase or rate" }
+        case Kind.Distribution { return "avg, min, max, sum, count, rate, p50, p95 or p99" }
+        case Kind.Summary { return "avg, sum, count, rate, p50, p95 or p99" }
+    }
+}
+
+fn byTime(a: *Point, b: *Point) -> i32 {
+    if a.time != b.time { return a.time < b.time ? -1 : 1 }
+    return a.count < b.count ? -1 : a.count > b.count ? 1 : 0
+}
+
+/// The last sample of a level in one interval belongs to the sum over the series.
+struct Latest { bucket: i64, value: f64 }
+
+/// Puts the points of a gauge, or of a sum that goes up and down, into the cells of its group.
+fn addLevel(g: *Group, s: *Series, q: *MetricQuery, agg: Agg) {
+    local latest = Latest { bucket: 0, value: 0.0 }
+    local open = false
+    for p in s.points {
+        if p.time < q.first { continue }
+        local x: f64 = 0.0
+        switch p.value { case Option.Some(v) { x = v } case Option.None { continue } }
+        if x != x { continue }
+        local bucket = bucketOf(p.time, q.interval)
+        if agg == Agg.Sum {
+            if open && latest.bucket != bucket { cellOf(g, latest.bucket).total += latest.value }
+            latest = Latest { bucket: bucket, value: x }
+            open = true
+            cellOf(g, bucket).n += 1.0
+            continue
+        }
+        local c = cellOf(g, bucket)
+        c.n += 1.0
+        c.total += x
+        c.lower(x)
+        c.higher(x)
+        if shareOf(agg) > 0.0 { c.sketch.add(x) }
+    }
+    if open { cellOf(g, latest.bucket).total += latest.value }
+}
+
+/// Whether a cumulative point counts from another start than the one before it.
+fn restarted(now: *Point, before: *Point) -> bool { return now.start != 0 && before.start != 0 && now.start != before.start }
+
+/// Puts what a counter, a histogram or a summary gained at each point into the cells of its group.
+fn addGrowth(g: *Group, s: *Series, q: *MetricQuery, agg: Agg, kind: Kind) {
+    for i in 0..s.points.length() {
+        local p = s.points.get(i)
+        if p.time < q.first { continue }
+        local before: *Point = nil
+        if !s.delta && i > 0 && !restarted(p, s.points.get(i - 1)) { before = s.points.get(i - 1) }
+        // The first point of a cumulative series: all it holds is new when it started counting just now.
+        if !s.delta && i == 0 && (p.start == 0 || p.start < q.first - MARGIN) { continue }
+        local bucket = bucketOf(p.time, q.interval)
+
+        if kind == Kind.Counter {
+            local x: f64 = 0.0
+            switch p.value { case Option.Some(v) { x = v } case Option.None { continue } }
+            if before != nil {
+                local old = before.value.unwrapOr(0.0)
+                // Below the point before, the sender has started again from 0.
+                if x >= old { x -= old }
+            }
+            if x != x { continue }
+            local c = cellOf(g, bucket)
+            c.n += 1.0
+            c.total += x
+            continue
+        }
+
+        if before != nil && p.count < before.count { before = nil }
+        local share = shareOf(agg)
+        if kind == Kind.Distribution && share > 0.0 {
+            local now = shapeOf(&p.shape)
+            local spans: Option<Vec<Span>> = Option.None
+            if before != nil {
+                local old = shapeOf(&before.shape)
+                spans = spansSince(&now, &old, Option.None)
+            }
+            if spans.isNone() {
+                before = nil
+                spans = spansSince(&now, nil, p.max)
+            }
+            local c = cellOf(g, bucket)
+            switch spans {
+                case Option.Some(list) { for part in list { c.sketch.addRange(part.lower, part.upper, part.count) } }
+                case Option.None { }
+            }
+        }
+        local c = cellOf(g, bucket)
+        c.n += 1.0
+        c.count += p.count - (before == nil ? 0.0 : before.count)
+        switch p.sum { case Option.Some(x) { c.sum += x - (before == nil ? 0.0 : before.sum.unwrapOr(0.0)) } case Option.None { } }
+        // The extremes of a cumulative histogram are those since its start, not of the interval.
+        if s.delta {
+            switch p.min { case Option.Some(x) { c.lower(x) } case Option.None { } }
+            switch p.max { case Option.Some(x) { c.higher(x) } case Option.None { } }
+        }
+        if kind == Kind.Summary && share > 0.0 {
+            switch quantileOf(&p.shape, share) {
+                case Option.Some(x) {
+                    c.total += x
+                    c.low = Option.Some(c.low.unwrapOr(0.0) + 1.0)          // how many gave one
+                }
+                case Option.None { }
+            }
+        }
+    }
+}
+
+/// The value a summary gives for a share, when its sender worked that one out.
+fn quantileOf(text: *String, share: f64) -> Option<f64> {
+    if text.length() == 0 { return Option.None }
+    local r = JsonReader(text.asStr())
+    r.beginArray()
+    while r.nextElement() {
+        local pair = Vec<f64>()
+        readNumbers(&r, &pair)
+        if pair.length() == 2 && *pair.get(0) == share { return Option.Some(*pair.get(1)) }
+    }
+    return Option.None
+}
+
+/// The number of a cell, `None` when it has none for this aggregation.
+fn numberOf(c: *Cell, agg: Agg, kind: Kind, interval: i64) -> Option<f64> {
+    local seconds = interval as f64 / 1000000000.0
+    local distribution = kind == Kind.Distribution || kind == Kind.Summary
+    switch agg {
+        case Agg.Default { return Option.None }
+        case Agg.Average {
+            if distribution { return c.count > 0.0 ? Option.Some(c.sum / c.count) : Option.None }
+            return c.n > 0.0 ? Option.Some(c.total / c.n) : Option.None
+        }
+        case Agg.Min { return c.low }
+        case Agg.Max { return c.high }
+        case Agg.Sum { return Option.Some(distribution ? c.sum : c.total) }
+        case Agg.Count { return Option.Some(distribution ? c.count : c.n) }
+        case Agg.Increase { return Option.Some(c.total) }
+        case Agg.Rate { return Option.Some((distribution ? c.count : c.total) / seconds) }
+        case Agg.P50, Agg.P95, Agg.P99 {
+            if kind == Kind.Summary {
+                local senders = c.low.unwrapOr(0.0)
+                return senders > 0.0 ? Option.Some(c.total / senders) : Option.None
+            }
+            return c.sketch.isEmpty() ? Option.None : Option.Some(c.sketch.quantile(shareOf(agg)))
+        }
+    }
+}
+
+fn byId(a: *Place, b: *Place) -> i32 { return a.series.id.compare(b.series.id.asStr()) }
+
+struct Place { series: *Series }
+
+struct GroupPlace { group: *Group }
+
+/// Rows without the field come first.
+fn compareBy(a: *Vec<Option<String>>, b: *Vec<Option<String>>) -> i32 {
+    for i in 0..a.length() {
+        local x = copied(a.get(i))
+        local y = copied(b.get(i))
+        if x.isNone() || y.isNone() {
+            if x.isNone() != y.isNone() { return x.isNone() ? -1 : 1 }
+            continue
+        }
+        local c = x.unwrap().compare(y.unwrap().asStr())
+        if c != 0 { return c }
+    }
+    return 0
+}
+
+/// The groups with the most points come first.
+fn largestFirst(a: *GroupPlace, b: *GroupPlace) -> i32 {
+    if a.group.points != b.group.points { return a.group.points > b.group.points ? -1 : 1 }
+    return compareBy(&a.group.by, &b.group.by)
+}
+
+struct CellPlace { cell: *Cell }
+
+fn earlier(a: *CellPlace, b: *CellPlace) -> i32 { return a.cell.bucket < b.cell.bucket ? -1 : a.cell.bucket > b.cell.bucket ? 1 : 0 }
+
+/// Runs a query for the values of a metric inside `Store.read`. The inner `Err` says what is wrong with the query.
+export fn metricValues(ctx: *FiberContext, store: *Store, q: *MetricQuery, deadline: i64) -> Result<Result<String, String>, StoreError> {
+    local started = sysClockNanos()
+    local points = PointSink(q)
+    local sink: Sink = points
+    local stats = scanInto(ctx, store, &q.scan, sink, deadline)?
+
+    // The kind of the metric is that of its newest point; a series of another kind is left out.
+    local head: *Series = nil
+    local order = Vec<Place>()
+    for s in points.all { order.push(Place { series: s }) }
+    order.sortBy(byId)
+    for p in order { if head == nil || p.series.newest > head.newest { head = p.series } }
+    local kind = head == nil ? Kind.Level : kindOf(head)
+    local agg = q.agg
+    if head != nil {
+        if agg == Agg.Default { agg = defaultAgg(kind, &head.kind) }
+        if !allows(kind, agg) { return Result.Ok(Result.Err(format("agg: `{}` is a {}; use {}", &q.metric, &head.kind, allowed(kind)))) }
+    }
+
+    local groups = Vec<Group>()
+    local known = HashMap<String, usize>()
+    for place in order {
+        local s = place.series
+        if kindOf(s) != kind { continue }
+        local key = String()
+        for v in s.by {
+            local value = copied(v)
+            switch value {
+                case Option.Some(t) {
+                    key.append(format("|{}:", t.length()))
+                    key.append(t)
+                }
+                case Option.None { key.append("|-") }
+            }
+        }
+        local at: usize = 0
+        switch known.get(key.clone()) {
+            case Option.Some(i) { at = *i }
+            case Option.None {
+                local g = Group { by: Vec<Option<String>>(), points: 0, cells: Vec<Cell>(), at: HashMap<String, usize>() }
+                for v in s.by { g.by.push(copied(v)) }
+                at = groups.length()
+                groups.push(g)
+                known.put(key, at)
+            }
+        }
+        local g = groups.get(at)
+        g.points += s.points.length()
+        s.points.sortBy(byTime)
+        if kind == Kind.Level { addLevel(g, s, q, agg) } else { addGrowth(g, s, q, agg, kind) }
+        ctx.yieldNow()
+    }
+
+    local shown = Vec<GroupPlace>()
+    for g in groups { if !g.cells.isEmpty() { shown.push(GroupPlace { group: g }) } }
+    shown.sortBy(largestFirst)
+
+    local w = JsonWriter()
+    w.beginObject()
+    w.key(METRIC)
+    w.valueString(q.metric.asStr())
+    if head != nil {
+        w.key(TYPE)
+        w.valueString(head.kind.asStr())
+        if head.unit.length() > 0 {
+            w.key(UNIT)
+            w.valueString(head.unit.asStr())
+        }
+        w.key("agg")
+        w.valueString(aggName(agg))
+    }
+    w.key("intervalSeconds")
+    w.valueInt(q.interval / SECOND)
+    w.key("series")
+    w.beginArray()
+    for p, n in shown {
+        if n == q.limit { break }
+        writeGroup(&w, p.group, q, agg, kind)
+    }
+    w.endArray()
+    w.key("more")
+    w.valueBool(shown.length() > q.limit)
+    w.key("partial")
+    w.valueBool(stats.partial || points.overflow)
+    w.key("scannedRows")
+    w.valueInt(stats.rows as i64)
+    w.key("scannedBytes")
+    w.valueInt(stats.bytes as i64)
+    w.key("tookMs")
+    w.valueInt((sysClockNanos() - started) / 1000000)
+    w.endObject()
+    return Result.Ok(Result.Ok(w.out.clone()))
+}
+
+fn writeGroup(w: *JsonWriter, g: *Group, q: *MetricQuery, agg: Agg, kind: Kind) {
+    w.beginObject()
+    w.key("by")
+    w.beginObject()
+    for name, i in q.groupBy {
+        w.key(name.asStr())
+        switch *g.by.get(i) {
+            case Option.Some(t) { w.valueString(t.asStr()) }
+            case Option.None { w.valueNull() }
+        }
+    }
+    w.endObject()
+    w.key("points")
+    w.beginArray()
+    local order = Vec<CellPlace>()
+    for c in g.cells { order.push(CellPlace { cell: c }) }
+    order.sortBy(earlier)
+    for p in order {
+        switch numberOf(p.cell, agg, kind, q.interval) {
+            case Option.Some(x) {
+                w.beginObject()
+                w.key("time")
+                w.valueString(formatTime(p.cell.bucket).asStr())
+                w.key(VALUE)
+                putJson(w, &Value.Float(x))
+                w.endObject()
+            }
+            case Option.None { }
+        }
+    }
+    w.endArray()
+    w.endObject()
+}
+
+// ---- the list of metrics ----
+
+struct Name {
+    name: String
+    kind: String
+    unit: String
+    description: String
+    temporality: String
+    newest: i64
+    services: Vec<String>
+}
+
+class NameSink {
+    all: Vec<Name>
+    at: HashMap<String, usize>
+    overflow: bool
+
+    fn init(self) {
+        self.all = Vec<Name>()
+        self.at = HashMap<String, usize>()
+        self.overflow = false
+    }
+}
+
+impl Sink for NameSink {
+    fn wants(self, first: i64, last: i64) -> bool { return true }
+
+    fn take(self, g: *RowGroup, piece: usize, mask: *Vec<bool>) -> Result<bool, StoreError> {
+        local names = textsNamed(g, METRIC, mask)?
+        local kinds = textsNamed(g, TYPE, mask)?
+        local units = textsNamed(g, UNIT, mask)?
+        local descriptions = textsNamed(g, "description", mask)?
+        local temporalities = textsNamed(g, TEMPORALITY, mask)?
+        local services = textsNamed(g, SERVICE, mask)?
+        local times = g.times()?.ints()
+        for row in 0..g.rows {
+            if !*mask.get(row) || names.get(row).isNone() || kinds.get(row).isNone() { continue }
+            local name = textAt(&names, row)
+            local i: usize = 0
+            switch self.at.get(name.clone()) {
+                case Option.Some(n) { i = *n }
+                case Option.None {
+                    if self.all.length() == MAX_NAMES {
+                        self.overflow = true
+                        continue
+                    }
+                    i = self.all.length()
+                    self.all.push(Name { name: name.clone(), kind: String(), unit: String(), description: String(), temporality: String(),
+                        newest: -1, services: Vec<String>() })
+                    self.at.put(name, i)
+                }
+            }
+            local m = self.all.get(i)
+            if times[row] > m.newest {
+                m.newest = times[row]
+                m.kind = textAt(&kinds, row)
+                m.unit = textAt(&units, row)
+                m.description = textAt(&descriptions, row)
+                m.temporality = textAt(&temporalities, row)
+            }
+            local service = textAt(&services, row)
+            if service.length() > 0 {
+                local known = false
+                for s in m.services { if s.equals(&service) { known = true } }
+                if !known && m.services.length() < MOST_GROUPS { m.services.push(service) }
+            }
+        }
+        return Result.Ok(true)
+    }
+}
+
+struct NamePlace { metric: *Name }
+
+fn byName(a: *NamePlace, b: *NamePlace) -> i32 { return a.metric.name.compare(b.metric.name.asStr()) }
+
+fn byText(a: *String, b: *String) -> i32 { return a.compare(b.asStr()) }
+
+/// The metrics that have points between `first` and `last`, inside `Store.read`.
+export fn listMetrics(ctx: *FiberContext, store: *Store, stream: *String, first: i64, last: i64, deadline: i64) -> Result<String, StoreError> {
+    local started = sysClockNanos()
+    local scan = Query()
+    scan.stream = stream.clone()
+    scan.first = first
+    scan.last = last
+    scan.filters = Vec<Filter>()
+    local names = NameSink()
+    local sink: Sink = names
+    local stats = scanInto(ctx, store, &scan, sink, deadline)?
+
+    local order = Vec<NamePlace>()
+    for m in names.all { order.push(NamePlace { metric: m }) }
+    order.sortBy(byName)
+    local w = JsonWriter()
+    w.beginObject()
+    w.key("metrics")
+    w.beginArray()
+    for p in order {
+        local m = p.metric
+        w.beginObject()
+        w.key("name")
+        w.valueString(m.name.asStr())
+        w.key(TYPE)
+        w.valueString(m.kind.asStr())
+        writeText(&w, UNIT, &m.unit)
+        writeText(&w, "description", &m.description)
+        writeText(&w, TEMPORALITY, &m.temporality)
+        w.key("services")
+        w.beginArray()
+        m.services.sortBy(byText)
+        for s in m.services { w.valueString(s.asStr()) }
+        w.endArray()
+        w.endObject()
+    }
+    w.endArray()
+    w.key("partial")
+    w.valueBool(stats.partial || names.overflow)
+    w.key("scannedRows")
+    w.valueInt(stats.rows as i64)
+    w.key("scannedBytes")
+    w.valueInt(stats.bytes as i64)
+    w.key("tookMs")
+    w.valueInt((sysClockNanos() - started) / 1000000)
+    w.endObject()
+    return Result.Ok(w.out.clone())
+}
+
+fn writeText(w: *JsonWriter, key: str, text: *String) {
+    if text.length() == 0 { return }
+    w.key(key)
+    w.valueString(text.asStr())
+}
+
+#if test
+from "std" import println
+from "github.com/hasirciogluhq/xl-fiber/multi" import Runtime
+from "github.com/hasirciogluhq/xl-log" import Format, Level, Logger, Output
+from "github.com/hasirciogluhq/xl-otlp" import Encoding, readMetrics
+from "../ingest/intake" import Intake, Rules
+from "../ingest/metrics" import takeMetrics
+from "../store/fake" import Fake
+from "../store/index" import Objects, StoreSettings
+
+const BASE: i64 = 1798200000000000000            // 2026-12-25T12:00:00Z
+
+/// A store in memory with metrics, and a thread that asks it.
+class Bench {
+    fake: Fake
+    log: Logger
+    store: Store
+    rt: Runtime
+    rules: Rules
+
+    fn init(self) {
+        self.fake = Fake()
+        self.log = Logger(Level.Error, Format.Json, Output.Stdout)
+        local objects: Objects = self.fake
+        self.store = Store(objects, StoreSettings { flushMs: 0, memoryLimit: 1000000000, retentionDays: 0, readers: 1 }, &self.log)
+        self.rt = Runtime(1)
+        self.rules = Rules { secrets: Vec<String>(), retentionDays: 0 }
+        self.store.start().unwrap()
+    }
+
+    fn drop(self) {
+        self.store.stop()
+        self.rt.shutdown()
+    }
+
+    /// Takes one metric as it stands in an OTLP request.
+    fn send(self, metric: *String) {
+        local body = String("{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"api\"}}]},\"scopeMetrics\":[{\"metrics\":[")
+        body.append(metric)
+        body.append("]}]}]}")
+        local request = readMetrics(&body, Encoding.Json).unwrap()
+        local me = self
+        local of = &request
+        self.rt.blockOn(|ctx: *FiberContext| {
+            local intake = Intake(&me.rules, BASE)
+            takeMetrics(of, &intake)
+            me.store.append(ctx, intake.part(&String("metrics")).unwrap().unwrap()).unwrap()
+        })
+    }
+
+    /// The `series` of the answer to a query over ten minutes in intervals of five, or what is wrong with the query.
+    fn ask(self, members: str) -> String {
+        local text = format("{{\"from\":\"2026-12-25T12:00:00Z\",\"to\":\"2026-12-25T12:10:00Z\",\"interval\":\"5m\",{}}}", members)
+        local q = parseMetricQuery(&text, "metrics").unwrap()
+        local out = String()
+        local (me, query, into) = (self, &q, &out)
+        self.rt.blockOn(|ctx: *FiberContext| {
+            me.store.read(ctx, |on: *FiberContext| {
+                switch metricValues(on, &me.store, query, sysClockNanos() + 60000000000).unwrap() {
+                    case Result.Ok(body) { *into = body.clone() }
+                    case Result.Err(why) { *into = why.clone() }
+                }
+            })
+        })
+        local at = out.find("\"series\":")
+        if at < 0 { return out }
+        return out.slice(at as usize + 9, out.find(",\"more\"") as usize - at as usize - 9)
+    }
+
+    fn expect(self, members: str, want: str) {
+        local got = self.ask(members)
+        if !got.equals(want) { println("asked {}\n  got {}\n want {}", members, &got, want) }
+        assert!(got.equals(want))
+    }
+}
+
+/// A point `seconds` after 12:00 with these further members.
+fn point(seconds: i64, members: str) -> String {
+    return format("{{\"timeUnixNano\":\"{}\",\"startTimeUnixNano\":\"{}\",{}}}", BASE + seconds * SECOND, BASE - 60 * SECOND, members)
+}
+
+fn metric(name: str, kind: str, head: str, points: *Vec<String>) -> String {
+    local out = format("{{\"name\":\"{}\",\"unit\":\"ms\",\"{}\":{{{}\"dataPoints\":[", name, kind, head)
+    for p, i in *points {
+        if i > 0 { out.append(",") }
+        out.append(p)
+    }
+    out.append("]}}")
+    return out
+}
+
+fn one(x: f64, y: f64) -> String {
+    return format("[{{\"by\":{{}},\"points\":[{{\"time\":\"2026-12-25T12:00:00.000Z\",\"value\":{}}},{{\"time\":\"2026-12-25T12:05:00.000Z\",\"value\":{}}}]}}]", x, y)
+}
+
+@test fn gaugesAreAveragedAndSummed() {
+    local b = new Bench()
+    defer delete b
+    local points = Vec<String>()
+    points.push(point(10, "\"asDouble\":2.5,\"attributes\":[{\"key\":\"host\",\"value\":{\"stringValue\":\"a\"}}]"))
+    points.push(point(20, "\"asDouble\":4.5,\"attributes\":[{\"key\":\"host\",\"value\":{\"stringValue\":\"a\"}}]"))
+    points.push(point(30, "\"asDouble\":10.5,\"attributes\":[{\"key\":\"host\",\"value\":{\"stringValue\":\"b\"}}]"))
+    points.push(point(310, "\"asDouble\":1.5,\"attributes\":[{\"key\":\"host\",\"value\":{\"stringValue\":\"b\"}}]"))
+    b.send(&metric("g", "gauge", "", &points))
+    b.expect("\"metric\":\"g\"", one(17.5 / 3.0, 1.5).asStr())
+    // The sum takes the last value of each series.
+    b.expect("\"metric\":\"g\",\"agg\":\"sum\"", one(15.0, 1.5).asStr())
+    b.expect("\"metric\":\"g\",\"agg\":\"max\"", one(10.5, 1.5).asStr())
+    assert!(b.ask("\"metric\":\"g\",\"groupBy\":[\"host\"]").startsWith("[{\"by\":{\"host\":\"a\"},\"points\":[{\"time\":\"2026-12-25T12:00:00.000Z\",\"value\":3.5}]},{\"by\":{\"host\":\"b\"}"))
+    assert!(b.ask("\"metric\":\"g\",\"agg\":\"rate\"").startsWith("agg: `g` is a gauge"))
+    b.expect("\"metric\":\"none\"", "[]")
+    b.expect("\"metric\":\"g\",\"filters\":[{\"field\":\"host\",\"op\":\"eq\",\"value\":\"c\"}]", "[]")
+}
+
+@test fn countersGiveWhatTheyGrewBy() {
+    local b = new Bench()
+    defer delete b
+    local points = Vec<String>()
+    points.push(point(10, "\"asInt\":\"5\""))
+    points.push(point(20, "\"asInt\":\"8\""))
+    points.push(point(310, "\"asInt\":\"20\""))
+    points.push(point(320, "\"asInt\":\"4\""))          // started again
+    b.send(&metric("c", "sum", "\"aggregationTemporality\":2,\"isMonotonic\":true,", &points))
+    b.expect("\"metric\":\"c\"", one(8.0, 16.0).asStr())
+    b.expect("\"metric\":\"c\",\"agg\":\"rate\"", one(8.0 / 300.0, 16.0 / 300.0).asStr())
+    b.send(&metric("d", "sum", "\"aggregationTemporality\":1,\"isMonotonic\":true,", &points))
+    b.expect("\"metric\":\"d\"", one(13.0, 24.0).asStr())
+}
+
+@test fn percentilesOfHistograms() {
+    local b = new Bench()
+    defer delete b
+    local points = Vec<String>()
+    points.push(point(10, "\"count\":\"100\",\"sum\":1000,\"explicitBounds\":[10,20],\"bucketCounts\":[\"100\",\"0\",\"0\"]"))
+    points.push(point(310, "\"count\":\"200\",\"sum\":2500,\"explicitBounds\":[10,20],\"bucketCounts\":[\"100\",\"100\",\"0\"]"))
+    b.send(&metric("h", "histogram", "\"aggregationTemporality\":2,", &points))
+    b.expect("\"metric\":\"h\"", one(10.0, 15.0).asStr())
+    b.expect("\"metric\":\"h\",\"agg\":\"count\"", one(100.0, 100.0).asStr())
+    local median = b.ask("\"metric\":\"h\",\"agg\":\"p50\"")
+    // About 5 in the first interval and about 15 in the second, which holds only what came after the first.
+    assert!(median.contains("12:00:00.000Z\",\"value\":4.9") || median.contains("12:00:00.000Z\",\"value\":5."))
+    assert!(median.contains("12:05:00.000Z\",\"value\":14.9") || median.contains("12:05:00.000Z\",\"value\":15."))
+}
+
+@test fn exponentialBucketsAreBroughtToOneScale() {
+    local before = shapeOf(&String("{\"scale\":1,\"zero\":1,\"positive\":{\"offset\":0,\"counts\":[1,1]}}"))
+    local now = shapeOf(&String("{\"scale\":0,\"zero\":2,\"positive\":{\"offset\":0,\"counts\":[5,1]}}"))
+    local spans = spansSince(&now, &before, Option.None).unwrap()
+    assert!(spans.length() == 3 && spans.get(0).count == 1.0 && spans.get(1).count == 3.0 && spans.get(2).count == 1.0)
+    assert!(spans.get(1).lower > 0.999 && spans.get(1).lower < 1.001 && spans.get(1).upper > 1.999 && spans.get(1).upper < 2.001)
+    // Fewer values than before: the series has started again.
+    assert!(spansSince(&before, &now, Option.None).isNone())
+}
+
+@test fn summariesAndTheList() {
+    local b = new Bench()
+    defer delete b
+    local points = Vec<String>()
+    points.push(point(10, "\"count\":\"4\",\"sum\":8,\"quantileValues\":[{\"quantile\":0.5,\"value\":1.5}]"))
+    points.push(point(310, "\"count\":\"10\",\"sum\":32,\"quantileValues\":[{\"quantile\":0.5,\"value\":3.5}]"))
+    b.send(&metric("s", "summary", "", &points))
+    b.expect("\"metric\":\"s\"", one(2.0, 4.0).asStr())
+    b.expect("\"metric\":\"s\",\"agg\":\"p50\"", one(1.5, 3.5).asStr())
+    b.expect("\"metric\":\"s\",\"agg\":\"p99\"", "[{\"by\":{},\"points\":[]}]")
+    local out = String()
+    local (me, into) = (b, &out)
+    b.rt.blockOn(|ctx: *FiberContext| {
+        me.store.read(ctx, |on: *FiberContext| {
+            local stream = String("metrics")
+            *into = listMetrics(on, &me.store, &stream, BASE, BASE + 3600 * SECOND, sysClockNanos() + 60000000000).unwrap()
+        })
+    })
+    assert!(out.startsWith("{\"metrics\":[{\"name\":\"s\",\"type\":\"summary\",\"unit\":\"ms\",\"services\":[\"api\"]}],\"partial\":false"))
+}
+#endif
