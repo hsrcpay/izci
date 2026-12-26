@@ -11,7 +11,7 @@ const NAME_BYTES = 256
 /// Reasons that are told to the sender; the rest is only counted.
 const TOLD = 5
 const PART_LEVEL = 1            // zstd-like effort of the deflate in a part: it lives for minutes
-const REDACTED = "[redacted]"
+export const REDACTED = "[redacted]"
 
 /// What the operator has set. It outlives every request.
 export struct Rules {

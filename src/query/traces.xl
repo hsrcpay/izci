@@ -1,0 +1,531 @@
+// The list of traces and the view of one trace, made from the rows of spans. A trace is the spans with one trace id; what the list says
+// about it comes from its root, the span without a parent, or from its first span while there is no root.
+from "std" import String, Vec, Option, Result, HashMap, JsonWriter, format, sysClockNanos, assert
+from "std" import toString
+from "github.com/hasirciogluhq/xl-column" import Value
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "../json" import RawJson, decode, jsonable
+from "../ingest/intake" import isStreamName
+from "../row/row" import TRACE_ID, SPAN_ID, PARENT_SPAN_ID, NAME, KIND, SERVICE, DURATION, STATUS, STATUS_MESSAGE
+from "../row/time" import DAY, bucketOf, formatTime
+from "../row/writer" import putJson
+from "../store/index" import Store, StoreError
+from "groups" import Codes, Numbers, codesOf, numbersOf
+from "index" import Stats, oldestRows, scanInto
+from "match" import containsFolded
+from "query" import Aggregate, FilterBody, Function, Query, filtersOf, parseFilters, timeIn, widthOf, MAX_BUCKETS, MAX_ROWS
+from "rowgroup" import RowGroup
+from "sink" import Sink
+
+/// Traces that one list keeps in memory at most; the answer is partial beyond that.
+const MAX_TRACES = 100000
+/// Spans of one trace that are sent at most.
+const MAX_SPANS = 5000
+const DEFAULT_TRACES = 100
+/// Spans this far outside the time range still count for a trace that starts inside it, and the other way round.
+const MARGIN: i64 = 900000000000
+
+export class TraceQuery {
+    stream: String
+    first: i64                  // a trace is in the list when it starts between these two, both included
+    last: i64
+    spanFilters: String         // the filters as JSON; a trace is in the list when one of its spans passes all of them
+    errors: Option<bool>        // only traces with, or without, a span that failed
+    name: String                // a part of the name of the root, in lower case
+    minMs: Option<f64>
+    maxMs: Option<f64>
+    limit: usize
+    offset: usize
+    oldestFirst: bool
+    interval: i64               // nanoseconds; 0 without buckets
+}
+
+@jsonable
+class TraceBody {
+    stream: String
+    @rename("from") start: RawJson
+    @rename("to") end: RawJson
+    @optional filters: Vec<FilterBody>
+    status: Option<String>
+    name: Option<String>
+    minDurationMs: Option<u32>
+    maxDurationMs: Option<u32>
+    limit: Option<u32>
+    offset: Option<u32>
+    order: Option<String>
+    interval: Option<String>
+}
+
+/// Reads a query for traces, or says what is wrong with it.
+export fn parseTraceQuery(text: *String) -> Result<TraceQuery, String> {
+    local body = decode<TraceBody>(text.asStr())?
+    local q = TraceQuery()
+    if !isStreamName(&body.stream) { return Result.Err(String("stream: not a name of a stream")) }
+    q.stream = body.stream.clone()
+    q.first = timeIn(&body.start, "from")?
+    local end = timeIn(&body.end, "to")?
+    if end <= q.first { return Result.Err(String("to: must be later than `from`")) }
+    q.last = end - 1
+    filtersOf(&body.filters)?                       // to say now what is wrong with them
+    q.spanFilters = encodeFilters(&body.filters)
+    q.errors = Option.None
+    switch body.status {
+        case Option.Some(s) {
+            if s.equals("error") { q.errors = Option.Some(true) }
+            else if s.equals("ok") { q.errors = Option.Some(false) }
+            else { return Result.Err(String("status: must be ok or error")) }
+        }
+        case Option.None { }
+    }
+    q.name = String()
+    switch body.name { case Option.Some(n) { q.name = n.toLowerAscii() } case Option.None { } }
+    q.minMs = Option.None
+    q.maxMs = Option.None
+    switch body.minDurationMs { case Option.Some(n) { q.minMs = Option.Some(n as f64) } case Option.None { } }
+    switch body.maxDurationMs { case Option.Some(n) { q.maxMs = Option.Some(n as f64) } case Option.None { } }
+    q.offset = body.offset.unwrapOr(0) as usize
+    q.limit = body.limit.unwrapOr(DEFAULT_TRACES) as usize
+    if q.offset + q.limit > MAX_ROWS { return Result.Err(format("limit: `offset` and `limit` together are more than {}", MAX_ROWS)) }
+    switch body.order {
+        case Option.Some(order) {
+            if order.equals("asc") { q.oldestFirst = true } else if !order.equals("desc") { return Result.Err(String("order: must be asc or desc")) }
+        }
+        case Option.None { }
+    }
+    switch body.interval {
+        case Option.Some(t) {
+            q.interval = widthOf(&t)
+            if q.interval == 0 { return Result.Err(String("interval: must be a number with s, m, h or d, such as 5m")) }
+            if (q.last - q.first) / q.interval >= MAX_BUCKETS { return Result.Err(format("interval: more than {} buckets", MAX_BUCKETS)) }
+        }
+        case Option.None { }
+    }
+    return Result.Ok(q)
+}
+
+fn encodeFilters(filters: *Vec<FilterBody>) -> String {
+    if filters.isEmpty() { return String() }
+    local w = JsonWriter()
+    w.beginArray()
+    for f in *filters {
+        w.beginObject()
+        w.key("field")
+        w.valueString(f.field.asStr())
+        w.key("op")
+        w.valueString(f.op.asStr())
+        if f.value.text.length() > 0 {
+            w.sep()
+            w.out.append("\"value\":")
+            w.out.append(&f.value.text)
+        }
+        w.endObject()
+    }
+    w.endArray()
+    return w.out.clone()
+}
+
+/// What the list knows of one trace.
+class Summary {
+    id: String
+    first: i64                  // the start of the first span and the end of the last
+    end: i64
+    spans: u32
+    errors: u32
+    services: Vec<String>
+    hasRoot: bool
+    // The head: the root, or the first span while there is none.
+    headStart: i64
+    headSpan: String
+    headMs: f64
+    name: String
+    service: String
+    kind: String
+    httpStatus: String
+    errorAt: i64                // of the first span that failed
+    errorText: String
+
+    fn durationMs(self) -> f64 { return self.hasRoot ? self.headMs : (self.end - self.first) as f64 / 1000000.0 }
+}
+
+/// One span as the list needs it.
+struct SpanRow {
+    traceId: String
+    spanId: String
+    start: i64
+    ms: f64
+    root: bool
+    failed: bool
+    name: String
+    service: String
+    kind: String
+    httpStatus: String
+    error: String
+}
+
+class Summaries {
+    all: Vec<Summary>
+    at: HashMap<String, usize>
+    overflow: bool
+
+    fn init(self) {
+        self.all = Vec<Summary>()
+        self.at = HashMap<String, usize>()
+        self.overflow = false
+    }
+
+    fn add(self, span: *SpanRow) {
+        local i: usize = 0
+        switch self.at.get(span.traceId.clone()) {
+            case Option.Some(n) { i = *n }
+            case Option.None {
+                if self.all.length() == MAX_TRACES {
+                    self.overflow = true
+                    return
+                }
+                local s = Summary()
+                s.id = span.traceId.clone()
+                s.first = span.start
+                s.end = span.start
+                i = self.all.length()
+                self.all.push(s)
+                self.at.put(span.traceId.clone(), i)
+            }
+        }
+        local s = self.all.get(i)
+        local end = span.start + (span.ms * 1000000.0) as i64
+        if span.start < s.first { s.first = span.start }
+        if end > s.end { s.end = end }
+        if isHead(s, span) {
+            s.hasRoot = span.root
+            s.headStart = span.start
+            s.headSpan = span.spanId.clone()
+            s.headMs = span.ms
+            s.name = span.name.clone()
+            s.service = span.service.clone()
+            s.kind = span.kind.clone()
+            s.httpStatus = span.httpStatus.clone()
+        }
+        s.spans++
+        if span.failed {
+            if s.errors == 0 || span.start < s.errorAt {
+                s.errorAt = span.start
+                s.errorText = span.error.clone()
+            }
+            s.errors++
+        }
+        if span.service.length() > 0 {
+            for name in s.services { if name.equals(&span.service) { return } }
+            s.services.push(span.service.clone())
+        }
+    }
+}
+
+/// A root comes before any other span, then the earlier one; the ids settle a tie, so that the answer is the same every time.
+fn isHead(s: *Summary, span: *SpanRow) -> bool {
+    if s.spans == 0 { return true }
+    if s.hasRoot != span.root { return span.root }
+    if span.start != s.headStart { return span.start < s.headStart }
+    return span.spanId.compare(s.headSpan.asStr()) < 0
+}
+
+/// The text of a field in each row of the group, "" without one.
+fn textsOf(g: *RowGroup, name: str, mask: *Vec<bool>) -> Result<Vec<String>, StoreError> {
+    local field = String(name)
+    local codes = codesOf(g, &field, mask)?
+    local out = Vec<String>()
+    for row in 0..g.rows {
+        local code = *codes.of.get(row)
+        out.push(code == 0 ? String() : codes.texts.get(code as usize - 1).clone())
+    }
+    return Result.Ok(out)
+}
+
+/// Collects the ids of the traces that have a span which passed the filters.
+class Matched {
+    ids: HashMap<String, bool>
+
+    fn init(self) { self.ids = HashMap<String, bool>() }
+}
+
+impl Sink for Matched {
+    fn wants(self, first: i64, last: i64) -> bool { return true }
+
+    fn take(self, g: *RowGroup, piece: usize, mask: *Vec<bool>) -> Result<bool, StoreError> {
+        local ids = textsOf(g, TRACE_ID, mask)?
+        for row in 0..g.rows { if *mask.get(row) && ids.get(row).length() > 0 { self.ids.put(ids.get(row).clone(), true) } }
+        return Result.Ok(true)
+    }
+}
+
+/// Adds every span to its trace; with `only`, the spans of those traces.
+class SpanSink {
+    into: *Summaries
+    only: *Matched              // nil for all
+
+    fn init(self, into: *Summaries, only: *Matched) {
+        self.into = into
+        self.only = only
+    }
+}
+
+impl Sink for SpanSink {
+    fn wants(self, first: i64, last: i64) -> bool { return true }
+
+    fn take(self, g: *RowGroup, piece: usize, mask: *Vec<bool>) -> Result<bool, StoreError> {
+        // All columns are read before the first span is added: a read may wait, and other pieces are read meanwhile.
+        local ids = textsOf(g, TRACE_ID, mask)?
+        local spanIds = textsOf(g, SPAN_ID, mask)?
+        local parents = textsOf(g, PARENT_SPAN_ID, mask)?
+        local names = textsOf(g, NAME, mask)?
+        local services = textsOf(g, SERVICE, mask)?
+        local kinds = textsOf(g, KIND, mask)?
+        local statuses = textsOf(g, STATUS, mask)?
+        local messages = textsOf(g, STATUS_MESSAGE, mask)?
+        local types = textsOf(g, "error.type", mask)?
+        local codes = textsOf(g, "http.response.status_code", mask)?
+        local oldCodes = textsOf(g, "http.status_code", mask)?
+        local duration = Aggregate { function: Function.Sum, field: String(DURATION) }
+        local durations = numbersOf(g, &duration)?
+        local times = g.times()?.ints()
+        for row in 0..g.rows {
+            if !*mask.get(row) || ids.get(row).length() == 0 { continue }
+            if self.only != nil && !self.only.ids.containsKey(ids.get(row).clone()) { continue }
+            local span = SpanRow {
+                traceId: ids.get(row).clone(), spanId: spanIds.get(row).clone(), start: times[row],
+                ms: *durations.has.get(row) ? *durations.of.get(row) : 0.0,
+                root: parents.get(row).length() == 0, failed: statuses.get(row).equals("error"),
+                name: names.get(row).clone(), service: services.get(row).clone(), kind: kinds.get(row).clone(),
+                httpStatus: codes.get(row).length() > 0 ? codes.get(row).clone() : oldCodes.get(row).clone(),
+                error: types.get(row).length() > 0 ? types.get(row).clone() : messages.get(row).clone()
+            }
+            self.into.add(&span)
+        }
+        return Result.Ok(true)
+    }
+}
+
+struct Place { trace: *Summary }
+
+fn newerTrace(a: *Place, b: *Place) -> i32 {
+    local (x, y) = (a.trace, b.trace)
+    if x.first != y.first { return x.first > y.first ? -1 : 1 }
+    return x.id.compare(y.id.asStr())
+}
+
+fn olderTrace(a: *Place, b: *Place) -> i32 {
+    local (x, y) = (a.trace, b.trace)
+    if x.first != y.first { return x.first < y.first ? -1 : 1 }
+    return x.id.compare(y.id.asStr())
+}
+
+fn passes(q: *TraceQuery, s: *Summary) -> bool {
+    if s.first < q.first || s.first > q.last { return false }
+    switch q.errors { case Option.Some(wanted) { if (s.errors > 0) != wanted { return false } } case Option.None { } }
+    if q.name.length() > 0 && !containsFolded(s.name.asStr(), q.name.asStr()) { return false }
+    local ms = s.durationMs()
+    switch q.minMs { case Option.Some(low) { if ms < low { return false } } case Option.None { } }
+    switch q.maxMs { case Option.Some(high) { if ms > high { return false } } case Option.None { } }
+    return true
+}
+
+/// Runs a query for traces inside `Store.read` and gives the body of the answer.
+export fn listTraces(ctx: *FiberContext, store: *Store, q: *TraceQuery, deadline: i64) -> Result<String, StoreError> {
+    local started = sysClockNanos()
+    local scan = Query()
+    scan.stream = q.stream.clone()
+    scan.first = q.first > MARGIN ? q.first - MARGIN : 0
+    scan.last = q.last < 9223372036854775807 - MARGIN ? q.last + MARGIN : q.last
+
+    // With filters, first the traces that have a span passing them, then all spans of those.
+    local matched = Matched()
+    local only: *Matched = nil
+    local partial = false
+    local (rows, bytes) = (0 as u64, 0 as u64)
+    if q.spanFilters.length() > 0 {
+        scan.filters = parseFilters(&q.spanFilters).unwrap()        // `parseTraceQuery` has read them
+        local first: Sink = matched
+        local stats = scanInto(ctx, store, &scan, first, deadline)?
+        partial = stats.partial
+        rows = stats.rows
+        bytes = stats.bytes
+        scan.filters.clear()
+        only = &matched
+    }
+    local traces = Summaries()
+    local spans = SpanSink(&traces, only)
+    local second: Sink = spans
+    local stats = scanInto(ctx, store, &scan, second, deadline)?
+    partial = partial || stats.partial || traces.overflow
+
+    local order = Vec<Place>()
+    for s in traces.all { if passes(q, s) { order.push(Place { trace: s }) } }
+    order.sortBy(q.oldestFirst ? olderTrace : newerTrace)
+
+    local w = JsonWriter()
+    w.beginObject()
+    w.key("traces")
+    w.beginArray()
+    for p, i in order { if i >= q.offset && i < q.offset + q.limit { writeSummary(&w, p.trace) } }
+    w.endArray()
+    w.key("total")
+    w.valueInt(order.length() as i64)
+    if q.interval > 0 { writeBuckets(&w, &order, q.interval) }
+    w.key("more")
+    w.valueBool(order.length() > q.offset + q.limit)
+    writeStats(&w, partial, rows + stats.rows, bytes + stats.bytes, started)
+    w.endObject()
+    return Result.Ok(w.out.clone())
+}
+
+fn writeStats(w: *JsonWriter, partial: bool, rows: u64, bytes: u64, started: i64) {
+    w.key("partial")
+    w.valueBool(partial)
+    w.key("scannedRows")
+    w.valueInt(rows as i64)
+    w.key("scannedBytes")
+    w.valueInt(bytes as i64)
+    w.key("tookMs")
+    w.valueInt((sysClockNanos() - started) / 1000000)
+}
+
+fn writeText(w: *JsonWriter, key: str, text: *String) {
+    if text.length() == 0 { return }
+    w.key(key)
+    w.valueString(text.asStr())
+}
+
+fn writeNumber(w: *JsonWriter, key: str, x: f64) {
+    w.key(key)
+    putJson(w, &Value.Float(x))
+}
+
+fn writeSummary(w: *JsonWriter, s: *Summary) {
+    w.beginObject()
+    w.key("traceId")
+    w.valueString(s.id.asStr())
+    w.key("time")
+    w.valueString(formatTime(s.first).asStr())
+    writeNumber(w, "durationMs", s.durationMs())
+    writeText(w, "name", &s.name)
+    writeText(w, "service", &s.service)
+    writeText(w, "kind", &s.kind)
+    writeText(w, "httpStatus", &s.httpStatus)
+    w.key("status")
+    w.valueString(s.errors > 0 ? "error" : "ok")
+    writeText(w, "error", &s.errorText)
+    w.key("spans")
+    w.valueInt(s.spans as i64)
+    w.key("errors")
+    w.valueInt(s.errors as i64)
+    w.key("services")
+    w.beginArray()
+    local names = Vec<String>()
+    for n in s.services { names.push(n.clone()) }
+    names.sortBy(byText)
+    for n in names { w.valueString(n.asStr()) }
+    w.endArray()
+    w.key("rootMissing")
+    w.valueBool(!s.hasRoot)
+    w.endObject()
+}
+
+fn byText(a: *String, b: *String) -> i32 { return a.compare(b.asStr()) }
+
+struct Sample { bucket: i64, ms: f64, failed: bool }
+
+fn bySample(a: *Sample, b: *Sample) -> i32 {
+    if a.bucket != b.bucket { return a.bucket < b.bucket ? -1 : 1 }
+    return a.ms < b.ms ? -1 : a.ms > b.ms ? 1 : 0
+}
+
+/// The index of the value that `percent` of `n` sorted values do not exceed (nearest rank).
+fn rank(n: usize, percent: usize) -> usize { return (n * percent + 99) / 100 - 1 }
+
+@test fn ranksAreTheNearestOnes() {
+    assert!(rank(1, 50) == 0 && rank(1, 95) == 0 && rank(2, 50) == 0 && rank(3, 50) == 1 && rank(100, 95) == 94 && rank(20, 95) == 18)
+}
+
+/// `buckets`: the number of traces, of failed ones, and the durations by the time the traces started.
+fn writeBuckets(w: *JsonWriter, traces: *Vec<Place>, interval: i64) {
+    local samples = Vec<Sample>()
+    for p in *traces {
+        local s = p.trace
+        samples.push(Sample { bucket: bucketOf(s.first, interval), ms: s.durationMs(), failed: s.errors > 0 })
+    }
+    samples.sortBy(bySample)
+    w.key("buckets")
+    w.beginArray()
+    local at: usize = 0
+    while at < samples.length() {
+        local bucket = samples.get(at).bucket
+        local to = at
+        local errors: usize = 0
+        while to < samples.length() && samples.get(to).bucket == bucket {
+            if samples.get(to).failed { errors++ }
+            to++
+        }
+        local n = to - at
+        w.beginObject()
+        w.key("time")
+        w.valueString(formatTime(bucket).asStr())
+        w.key("count")
+        w.valueInt(n as i64)
+        w.key("errors")
+        w.valueInt(errors as i64)
+        writeNumber(w, "p50Ms", samples.get(at + rank(n, 50)).ms)
+        writeNumber(w, "p95Ms", samples.get(at + rank(n, 95)).ms)
+        w.endObject()
+        at = to
+    }
+    w.endArray()
+}
+
+/// Whether `id` is a trace id in hex, in either case.
+export fn isTraceId(id: *String) -> bool {
+    if id.length() != 32 { return false }
+    for c in id.asStr() { if !(c >= b'0' && c <= b'9' || c >= b'a' && c <= b'f' || c >= b'A' && c <= b'F') { return false } }
+    return true
+}
+
+@test fn traceIds() {
+    assert!(isTraceId(&String("5b8efff798038103d269b633813fc60C")))
+    assert!(!isTraceId(&String("5b8efff798038103d269b633813fc60g")) && !isTraceId(&String("ab")) && !isTraceId(&String()))
+}
+
+/// The spans of one trace, oldest first, inside `Store.read`; `None` when there are none. `id` is a trace id.
+export fn oneTrace(ctx: *FiberContext, store: *Store, stream: *String, id: *String, first: i64, last: i64, deadline: i64) -> Result<Option<String>, StoreError> {
+    local started = sysClockNanos()
+    local lower = id.toLowerAscii()
+    local scan = Query()
+    scan.stream = stream.clone()
+    scan.first = first
+    scan.last = last
+    scan.limit = MAX_SPANS
+    scan.filters = parseFilters(&format("[{{\"field\":\"{}\",\"op\":\"eq\",\"value\":\"{}\"}}]", TRACE_ID, &lower)).unwrap()
+    local found = oldestRows(ctx, store, &scan, deadline)?
+    // With a part of the store unread it cannot be said that there is no such trace.
+    if found.rows.isEmpty() && !found.stats.partial { return Result.Ok(Option.None) }
+
+    local w = JsonWriter()
+    w.beginObject()
+    w.key("traceId")
+    w.valueString(lower.asStr())
+    w.key("spans")
+    w.beginArray()
+    for row, i in found.rows {
+        w.sep()
+        // How far behind the first span this one starts, in front of the fields of the row.
+        w.out.append("{\"offset_ms\":")
+        // Written by hand: putJson would put a comma in front of the number.
+        local behind: f64 = ((*found.times.get(i) - *found.times.get(0)) as f64) / 1000000.0
+        w.out.append(&toString(behind))
+        w.out.append(",")
+        w.out.append(row.asStr()[1..row.length()])
+    }
+    w.endArray()
+    w.key("more")
+    w.valueBool(found.more)
+    writeStats(&w, found.stats.partial, found.stats.rows, found.stats.bytes, started)
+    w.endObject()
+    return Result.Ok(Option.Some(w.out.clone()))
+}

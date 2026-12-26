@@ -1,18 +1,20 @@
-// The routes that take logs: plain JSON as Parseable takes it, and OTLP.
+// The routes that take records: logs as plain JSON as Parseable takes it, and logs and traces as OTLP.
 from "std" import String, Option, Result, JsonWriter, sysClockNanos
-from "github.com/hasirciogluhq/xl-otlp" import acceptedBody, badRequestBody, contentTypeOf, encodingOf, failureBody, partialLogsBody, readLogs
+from "github.com/hasirciogluhq/xl-otlp" import Encoding, acceptedBody, badRequestBody, contentTypeOf, encodingOf, failureBody, partialLogsBody, partialTracesBody, readLogs, readTraces
 from "github.com/hasirciogluhq/xl-web" import Problem, Request, Response, bytes, problem
 from "../auth/keys" import Scope
 from "../ingest/intake" import Intake, isStreamName
 from "../ingest/json" import readRecords
 from "../ingest/otlp" import takeLogs
+from "../ingest/spans" import takeSpans
 from "../store/index" import StoreError
 from "app" import App, checkStream, jsonText, storeProblem
 
 /// The header that names the stream, as Parseable calls it.
 const STREAM_HEADER = "X-P-Stream"
-/// Where OTLP logs go when the header is not there: exporters do not send it on their own.
-const OTLP_STREAM = "logs"
+/// Where OTLP data goes when the header is not there: exporters do not send it on their own.
+const OTLP_LOGS = "logs"
+const OTLP_TRACES = "traces"
 /// A body takes about this many times its size while it is read.
 const READ_FACTOR = 4
 
@@ -74,8 +76,35 @@ export fn postRecords(app: *App, req: *Request) -> Result<Response, Problem> {
 }
 
 /// `POST /v1/logs`: an OTLP request as Protobuf or JSON.
-export fn postOtlp(app: *App, req: *Request) -> Result<Response, Problem> {
-    local stream = streamOf(app, req, OTLP_STREAM)?
+export fn postOtlpLogs(app: *App, req: *Request) -> Result<Response, Problem> {
+    return takeOtlp(app, req, OTLP_LOGS, readLogRows, partialLogsBody)
+}
+
+/// `POST /v1/traces`: the same for spans.
+export fn postOtlpTraces(app: *App, req: *Request) -> Result<Response, Problem> {
+    return takeOtlp(app, req, OTLP_TRACES, readSpanRows, partialTracesBody)
+}
+
+/// Gives the records of a body to `into`; the body of the answer when it cannot be read.
+fn readLogRows(body: *String, encoding: Encoding, into: *Intake) -> String {
+    switch readLogs(body, encoding) {
+        case Result.Ok(logs) { takeLogs(&logs, into) }
+        case Result.Err(p) { return badRequestBody(encoding, &p) }
+    }
+    return String()
+}
+
+fn readSpanRows(body: *String, encoding: Encoding, into: *Intake) -> String {
+    switch readTraces(body, encoding) {
+        case Result.Ok(traces) { takeSpans(&traces, into) }
+        case Result.Err(p) { return badRequestBody(encoding, &p) }
+    }
+    return String()
+}
+
+/// An OTLP request: `read` takes its records, `partial` answers when some were rejected.
+fn takeOtlp<R: fn(*String, Encoding, *Intake) -> String, P: fn(Encoding, u32, *String) -> String>(app: *App, req: *Request, fallback: str, read: R, partial: P) -> Result<Response, Problem> {
+    local stream = streamOf(app, req, fallback)?
     switch encodingOf(&String(req.header("Content-Type"))) {
         case Option.None { return Result.Err(problem(415, "expected Content-Type: application/x-protobuf or application/json")) }
         case Option.Some(encoding) {
@@ -84,11 +113,7 @@ export fn postOtlp(app: *App, req: *Request) -> Result<Response, Problem> {
             local room = req.body().len * READ_FACTOR
             if !app.store.reserve(room) { return Result.Ok(bytes(503, media, failureBody(encoding, &storeProblem(&StoreError.Full).detail))) }
             local intake = Intake(app.rules, sysClockNanos())
-            local bad = String()
-            switch readLogs(&String(req.body()), encoding) {
-                case Result.Ok(logs) { takeLogs(&logs, &intake) }
-                case Result.Err(p) { bad = badRequestBody(encoding, &p) }
-            }
+            local bad = read(&String(req.body()), encoding, &intake)
             app.store.unreserve(room)
             if bad.length() > 0 { return Result.Ok(bytes(400, media, bad)) }
             switch save(app, req, &stream, &intake) {
@@ -96,7 +121,7 @@ export fn postOtlp(app: *App, req: *Request) -> Result<Response, Problem> {
                 case Result.Ok(_) { }
             }
             if intake.rejected == 0 { return Result.Ok(bytes(200, media, acceptedBody(encoding))) }
-            return Result.Ok(bytes(200, media, partialLogsBody(encoding, intake.rejected as u32, intake.reasons.get(0))))
+            return Result.Ok(bytes(200, media, partial(encoding, intake.rejected as u32, intake.reasons.get(0))))
         }
     }
 }

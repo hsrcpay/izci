@@ -5,13 +5,13 @@ from "../ingest/intake" import isStreamName
 from "../row/time" import SECOND, DAY, parseTime, timeOfNumber
 
 /// A query keeps this many rows in memory at most.
-const MAX_ROWS = 10000
+export const MAX_ROWS = 10000
 const DEFAULT_ROWS = 100
 const MAX_FILTERS = 50
 const MAX_GROUP_FIELDS = 3
 const MAX_AGGREGATES = 10
 /// Buckets of an interval over the whole time range.
-const MAX_BUCKETS = 10000
+export const MAX_BUCKETS = 10000
 
 /// How a value is compared. The other operators are one of these turned round.
 export enum Op { Equal, Contains, Greater, GreaterOrEqual, Less, LessOrEqual, Exists }
@@ -56,7 +56,7 @@ export class Query {
 }
 
 @jsonable
-class FilterBody {
+export class FilterBody {
     field: String
     op: String
     @optional value: RawJson
@@ -112,7 +112,7 @@ export fn parseFilters(text: *String) -> Result<Vec<Filter>, String> {
     return filtersOf(&bodies)
 }
 
-fn filtersOf(bodies: *Vec<FilterBody>) -> Result<Vec<Filter>, String> {
+export fn filtersOf(bodies: *Vec<FilterBody>) -> Result<Vec<Filter>, String> {
     if bodies.length() > MAX_FILTERS { return Result.Err(format("filters: more than {}", MAX_FILTERS)) }
     local out = Vec<Filter>()
     for f, i in *bodies {
@@ -150,7 +150,7 @@ fn parseGroups(body: *QueryBody, q: *Query) -> Result<bool, String> {
 }
 
 /// A time as RFC 3339 or as a number, see `timeOfNumber`.
-fn timeIn(raw: *RawJson, member: str) -> Result<i64, String> {
+export fn timeIn(raw: *RawJson, member: str) -> Result<i64, String> {
     local r = JsonReader(raw.text.asStr())
     local text = String()
     local time: Option<i64> = Option.None
@@ -168,7 +168,7 @@ fn timeIn(raw: *RawJson, member: str) -> Result<i64, String> {
 }
 
 /// `5m` in nanoseconds; 0 when it is no such text.
-fn widthOf(text: *String) -> i64 {
+export fn widthOf(text: *String) -> i64 {
     local n: i64 = 0
     if text.length() < 2 || !toI64(&text.slice(0, text.length() - 1), &n) || n <= 0 || n > 100000 { return 0 }
     switch text.at(text.length() - 1) {

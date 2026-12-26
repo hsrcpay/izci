@@ -11,8 +11,8 @@ A login to the dashboard (below) works with its cookie instead.
 
 | Scope | Allows |
 |---|---|
-| `ingest` | `/api/v1/ingest`, `/v1/logs` |
-| `query` | `/api/v1/query`, `/api/v1/streams`, `/api/v1/tail` |
+| `ingest` | `/api/v1/ingest`, `/v1/logs`, `/v1/traces` |
+| `query` | `/api/v1/query`, `/api/v1/traces`, `/api/v1/streams`, `/api/v1/tail` |
 | `admin` | everything, also the keys |
 
 A key without a scope or for other streams gets 403, a wrong one 401.
@@ -72,6 +72,29 @@ An OTLP request as `application/x-protobuf` or `application/json`. The stream is
 the body `message`, the resource attribute `service.name` `service`; other resource attributes get `resource.` in front, and the name of
 the scope is in `scope`.
 
+## Sending traces
+
+### `POST /v1/traces`
+
+An OTLP request as `application/x-protobuf` or `application/json`. The stream is `traces` without `X-P-Stream`. A span without a trace id and a
+span id is rejected; the answer then has `partialSuccess` with `rejectedSpans`.
+
+Every span is one row, at the time it started, so `/api/v1/query` finds spans like logs:
+
+| Field | |
+|---|---|
+| `trace_id`, `span_id`, `parent_span_id` | hex; a root span has no `parent_span_id` |
+| `name` | |
+| `kind` | `internal`, `server`, `client`, `producer` or `consumer` |
+| `service` | the resource attribute `service.name` |
+| `duration_ms` | a number with a fraction |
+| `status`, `status_message` | `ok` or `error`; left out when the span set none |
+| `scope` | the name of the instrumentation scope |
+| `events`, `links` | JSON text of an array |
+
+The attributes of the span are fields under their own names, those of the resource get `resource.` in front. An attribute with the name of
+one of the fields above gets a `_` in front.
+
 ## Queries
 
 ### `POST /api/v1/query`
@@ -116,6 +139,49 @@ aggregate. They are in the order of `time`, then of `count` from the largest; wi
 `more` says that there are further rows or groups. `partial` says that something is not in the answer: the time was over
 (`--query-timeout`), a segment could not be read, or there were more than 10000 groups. Sums are 64-bit floating point numbers.
 
+### `POST /api/v1/traces`
+
+The traces that started in a time range, one entry each.
+
+| Member | |
+|---|---|
+| `stream`, `from`, `to` | required, as above |
+| `filters` | as above; a trace is listed when one of its spans passes all of them |
+| `status` | `ok` or `error`; a trace is `error` when a span of it is |
+| `name` | the name of the root span contains this; ASCII letters match in either case |
+| `minDurationMs`, `maxDurationMs` | of the whole trace |
+| `limit`, `offset` | 100 and 0 when missing; together at most 10000 |
+| `order` | `desc` (the default) or `asc` |
+| `interval` | adds `buckets` with the count, the errors and the duration percentiles of each interval |
+
+```json
+{"traces":[{"traceId":"5b8efff798038103d269b633813fc60c","time":"2026-12-26T10:00:00.000Z","durationMs":412.5,"name":"POST /pay",
+            "service":"api","kind":"server","httpStatus":500,"status":"error","error":"card declined","spans":7,"errors":2,
+            "services":["api","bank"],"rootMissing":false}],
+ "total":956,
+ "buckets":[{"time":"2026-12-26T10:00:00.000Z","count":12,"errors":1,"p50Ms":80.0,"p95Ms":412.5}],
+ "more":true,"partial":false,"scannedRows":81920,"scannedBytes":1048576,"tookMs":9}
+```
+
+`name`, `service`, `kind`, `httpStatus` and `durationMs` are those of the root span. Without a root in the range, `rootMissing` is true, the
+earliest span stands for it and `durationMs` runs from the first start to the last end. Members without a value are left out. Spans up to
+15 minutes before `from` and after `to` are read too, so that a trace at the edge is complete.
+
+### `GET /api/v1/traces/<trace id>`
+
+Every span of one trace, oldest first. The query string may have `stream` (`traces` when missing), `from` and `to`; a range makes the search
+faster.
+
+```json
+{"traceId":"5b8efff798038103d269b633813fc60c",
+ "spans":[{"offset_ms":0.0,"time":"2026-12-26T10:00:00.000000000Z","service":"api","trace_id":"5b8efff798038103d269b633813fc60c",
+           "span_id":"eee19b7ec3c1b174","name":"POST /pay","kind":"server","duration_ms":412.5}],
+ "more":false,"partial":false,"scannedRows":8192,"scannedBytes":0,"tookMs":2}
+```
+
+A span has `offset_ms`, how long after the first span it started, and the fields of its row. 404 means that no span has this id. After 5000
+spans the answer stops and `more` is true. The logs of a trace are a query of their stream with a filter on `trace_id`.
+
 ### `GET /api/v1/streams`
 
 `{"streams":[{"name":"web","rows":500,"bytes":20312,"first":"...","last":"..."}]}`
@@ -132,5 +198,5 @@ came in through the server that is asked.
 
 ## Not built
 
-- Traces (`/v1/traces`), metrics and alerts.
+- Metrics and alerts.
 - Deleting a stream, percentiles, regular expressions, SQL.

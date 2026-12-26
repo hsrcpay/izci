@@ -1,4 +1,4 @@
-// One log record as the server keeps it: a time and named values. The names below mean the same in every stream.
+// One record, a log or a span, as the server keeps it: a time and named values. The names below mean the same in every stream.
 from "std" import String, Vec
 from "github.com/hasirciogluhq/xl-column" import Value
 
@@ -9,6 +9,13 @@ export const SERVICE = "service"
 export const TRACE_ID = "trace_id"
 export const SPAN_ID = "span_id"
 export const REQUEST_ID = "request_id"
+// Of a span.
+export const PARENT_SPAN_ID = "parent_span_id"
+export const NAME = "name"
+export const KIND = "kind"
+export const DURATION = "duration_ms"
+export const STATUS = "status"
+export const STATUS_MESSAGE = "status_message"
 
 export struct Field { name: String, value: Value }
 

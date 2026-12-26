@@ -21,7 +21,7 @@ then built with; the program does not build without it. `bun run dev` serves the
 
 ## Not built
 
-- Pages for traces, metrics and alerts: the server has nothing for them yet.
+- Pages for traces (the server has the API, `docs/api.md`), metrics and alerts.
 - An overview page.
 - Fonts other than the Latin ones; other letters use a font of the system.
 - Tests in a browser.

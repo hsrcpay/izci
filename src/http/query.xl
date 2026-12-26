@@ -1,11 +1,12 @@
-// The routes that read: queries, the list of streams, and the live tail.
+// The routes that read: queries, traces, the list of streams, and the live tail.
 from "std" import String, Vec, Option, Result, JsonWriter, format, sysClockNanos
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
 from "github.com/hasirciogluhq/xl-web" import BodyWriter, Problem, Request, Response, events, problem
 from "../auth/keys" import Scope
 from "../ingest/intake" import isStreamName
 from "../query/index" import Query, answer, parseFilters, parseQuery, rowsOf
-from "../row/time" import formatTime
+from "../query/traces" import isTraceId, listTraces, oneTrace, parseTraceQuery
+from "../row/time" import formatTime, parseTime
 from "../store/index" import Piece, StoreError, pieceOfPart
 from "app" import App, checkStream, jsonText, storeProblem
 
@@ -16,6 +17,8 @@ const TAIL_ROWS = 500
 const TAIL_PING_NANOS = 15000000000
 /// How often the tail asks whether its reader may still read.
 const TAIL_CHECK_NANOS = 5000000000
+/// The stream of the view of one trace when the request names none: where OTLP spans go without a header.
+const TRACE_STREAM = "traces"
 
 /// `POST /api/v1/query`
 export fn postQuery(app: *App, req: *Request) -> Result<Response, Problem> {
@@ -33,6 +36,68 @@ export fn postQuery(app: *App, req: *Request) -> Result<Response, Problem> {
             switch result {
                 case Result.Ok(body) { return Result.Ok(jsonText(200, body)) }
                 case Result.Err(e) { return Result.Err(storeProblem(&e)) }
+            }
+        }
+    }
+}
+
+/// `POST /api/v1/traces`: the traces that started in a time range.
+export fn postTraces(app: *App, req: *Request) -> Result<Response, Problem> {
+    local grant = app.authorize(req, Scope.Query)?
+    switch parseTraceQuery(&String(req.body())) {
+        case Result.Err(why) { return Result.Err(problem(400, why)) }
+        case Result.Ok(q) {
+            checkStream(&grant, &q.stream)?
+            local result: Result<String, StoreError> = Result.Ok(String())
+            local (out, query, store) = (&result, &q, app.store)
+            local deadline = sysClockNanos() + app.queryTimeoutMs * 1000000
+            if !store.read(req.fiber(), |on: *FiberContext| { *out = listTraces(on, store, query, deadline) }) {
+                return Result.Err(problem(503, "too many queries are running; try again later"))
+            }
+            switch result {
+                case Result.Ok(body) { return Result.Ok(jsonText(200, body)) }
+                case Result.Err(e) { return Result.Err(storeProblem(&e)) }
+            }
+        }
+    }
+}
+
+/// `GET /api/v1/traces/<trace id>?stream=<name>&from=<time>&to=<time>`: every span of one trace.
+export fn getTrace(app: *App, req: *Request) -> Result<Response, Problem> {
+    local grant = app.authorize(req, Scope.Query)?
+    local id = String(req.param("id"))
+    if !isTraceId(&id) { return Result.Err(problem(400, "a trace id has 32 hex digits")) }
+    local stream = req.query("stream").unwrapOr(String(TRACE_STREAM))
+    if !isStreamName(&stream) { return Result.Err(problem(400, "stream: must name a stream")) }
+    checkStream(&grant, &stream)?
+    local first = timeParam(req, "from", 0)?
+    local last = timeParam(req, "to", 9223372036854775807)?
+
+    local result: Result<Option<String>, StoreError> = Result.Ok(Option.None)
+    local (out, of, trace, store) = (&result, &stream, &id, app.store)
+    local deadline = sysClockNanos() + app.queryTimeoutMs * 1000000
+    if !store.read(req.fiber(), |on: *FiberContext| { *out = oneTrace(on, store, of, trace, first, last, deadline) }) {
+        return Result.Err(problem(503, "too many queries are running; try again later"))
+    }
+    switch result {
+        case Result.Ok(found) {
+            switch found {
+                case Option.Some(body) { return Result.Ok(jsonText(200, body.clone())) }
+                case Option.None { return Result.Err(problem(404, "no such trace")) }
+            }
+        }
+        case Result.Err(e) { return Result.Err(storeProblem(&e)) }
+    }
+}
+
+/// An RFC 3339 time of the query string, or `otherwise` without one.
+fn timeParam(req: *Request, name: str, otherwise: i64) -> Result<i64, Problem> {
+    switch req.query(name) {
+        case Option.None { return Result.Ok(otherwise) }
+        case Option.Some(text) {
+            switch parseTime(text.asStr()) {
+                case Option.Some(t) { return Result.Ok(t) }
+                case Option.None { return Result.Err(problem(400, format("{}: must be a time such as 2026-12-26T10:00:00Z", name))) }
             }
         }
     }
