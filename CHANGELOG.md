@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/hsrcpay/izci/compare/v0.3.0...v0.4.0) (2026-12-26)
+
+
+### Features
+
+* trace list and waterfall in the dashboard ([#8](https://github.com/hsrcpay/izci/issues/8)) ([48fc5b5](https://github.com/hsrcpay/izci/commit/48fc5b501f475a7a344da13856e927e7e5aa3001))
+
 ## [0.3.0](https://github.com/hsrcpay/izci/compare/v0.2.0...v0.3.0) (2026-12-26)
 
 
