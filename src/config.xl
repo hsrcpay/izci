@@ -1,14 +1,15 @@
 // The settings: every one is a flag and an environment variable, and the flag wins. Secrets are variables only, because the arguments of
 // a process can be read by every user of the machine.
-from "std" import String, Vec, Option, Result, assert, format, toI64
+from "std" import String, Vec, Option, Result, JsonWriter, assert, format, toI64
 from "std/os/env" import get as environment
-from "github.com/hasirciogluhq/xl-cmd" import Arg, Cmd, Context
+from "github.com/hasirciogluhq/xl-cmd" import Arg, Cmd, Context, Source
 from "github.com/hasirciogluhq/xl-log" import Format, Level, formatOf, levelOf
 from "ingest/intake" import Rules
 from "name" import ENV_PREFIX
 from "store/index" import S3Settings, StoreSettings
 
 const MIN_PASSWORD = 16
+const SHOWN = "listen,threads,max-body,storage,data-dir,s3-endpoint,s3-region,s3-bucket,s3-prefix,s3-path-style,flush-interval,memory-limit,retention-days,query-threads,query-timeout,redact-fields,admin-user,log-level,log-format"
 const FLUSH_DISK_MS = 50
 /// A write to S3 costs money and time, so more requests share one.
 const FLUSH_S3_MS = 1000
@@ -27,6 +28,7 @@ export class Config {
     adminPassword: String
     logLevel: Level
     logFormat: Format
+    shown: String               // the settings as the dashboard shows them: a JSON array
 }
 
 fn setting(cmd: *Cmd, spec: str, name: str, help: str) -> *Arg { return cmd.option(spec, help).env(format("{}{}", ENV_PREFIX, name).asStr()) }
@@ -92,7 +94,38 @@ export fn readConfig(ctx: *Context) -> Result<Config, String> {
     }
     c.logLevel = levelOf(&ctx.get("log-level")).unwrapOr(Level.Info)
     c.logFormat = formatOf(&ctx.get("log-format")).unwrapOr(Format.Json)
+    c.shown = showSettings(ctx, flush)
     return Result.Ok(c)
+}
+
+/// Every setting that is a flag, with its value and where that comes from. Secrets are variables only and are not here.
+fn showSettings(ctx: *Context, flushMs: i64) -> String {
+    local w = JsonWriter()
+    w.beginArray()
+    for name in String(SHOWN).split(",") {
+        local variable = name.toUpperAscii().replaceAll("-", "_")
+        local value = ctx.get(name.asStr())
+        local origin = "default"
+        switch ctx.source(name.asStr()) {
+            case Source.CommandLine { origin = "flag" }
+            case Source.Environment { origin = "env" }
+            case Source.None, Source.Config, Source.Default { }
+        }
+        if name.equals("flush-interval") && value.length() == 0 { value = format("{}ms", flushMs) }
+        if name.equals("s3-path-style") { value = String(ctx.flag("s3-path-style") ? "true" : "false") }
+        w.beginObject()
+        w.key("flag")
+        w.valueString(format("--{}", name).asStr())
+        w.key("env")
+        w.valueString(format("{}{}", ENV_PREFIX, &variable).asStr())
+        w.key("value")
+        w.valueString(value.asStr())
+        w.key("from")
+        w.valueString(origin)
+        w.endObject()
+    }
+    w.endArray()
+    return w.out.clone()
 }
 
 fn readS3(ctx: *Context) -> Result<S3Settings, String> {

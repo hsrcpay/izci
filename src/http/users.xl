@@ -1,0 +1,145 @@
+// The routes that manage dashboard users, for administrators.
+from "std" import String, Vec, Option, Result, format, sysClockNanos
+from "github.com/hasirciogluhq/xl-fiber/blocking" import blocking
+from "github.com/hasirciogluhq/xl-web" import Problem, Request, Response, empty, json, problem
+from "../auth/keys" import Scope
+from "../auth/password" import hashPassword
+from "../auth/users" import addUser, endSessionsOf, findUser, isRole, isUserName, passwordProblem, removeUser
+from "../json" import jsonable
+from "../row/time" import formatTime
+from "../store/index" import State, User
+from "app" import App, storeProblem
+
+@jsonable
+class NewUser {
+    username: String
+    password: String
+    role: String
+}
+
+/// What to change; what is not there stays.
+@jsonable
+class Change {
+    @optional role: String
+    @optional password: String
+    @optional enabled: String       // "true" or "false"
+}
+
+@jsonable
+class UserInfo {
+    username: String
+    role: String
+    enabled: bool
+    fromSettings: bool
+    created: String         // empty for the one of the settings
+    lastLogin: String       // empty: never
+}
+
+@jsonable
+class UserList { users: Vec<UserInfo> }
+
+fn infoOf(u: *User) -> UserInfo {
+    local out = UserInfo()
+    out.username = u.name.clone()
+    out.role = u.role.clone()
+    out.enabled = u.enabled
+    out.fromSettings = false
+    out.created = formatTime(u.created)
+    out.lastLogin = u.lastLogin > 0 ? formatTime(u.lastLogin) : String()
+    return out
+}
+
+/// `GET /api/v1/users`
+export fn getUsers(app: *App, req: *Request) -> Result<Response, Problem> {
+    app.authorize(req, Scope.Admin)?
+    local out = UserList()
+    local admin = UserInfo()
+    admin.username = app.admin.name.clone()
+    admin.role = String("admin")
+    admin.enabled = true
+    admin.fromSettings = true
+    admin.created = String()
+    admin.lastLogin = String()
+    out.users.push(admin)
+    local state = app.store.state()
+    for u in state.get().users { if !u.name.equals(&app.admin.name) { out.users.push(infoOf(u)) } }
+    return Result.Ok(json(&out))
+}
+
+/// `POST /api/v1/users`
+export fn postUser(app: *App, req: *Request) -> Result<Response, Problem> {
+    app.authorize(req, Scope.Admin)?
+    local body = req.json<NewUser>()?
+    if !isUserName(&body.username) { return Result.Err(problem(422, "username: 1 to 64 of a-z, A-Z, 0-9, `.`, `_`, `-` and `@`")) }
+    if body.username.equals(&app.admin.name) { return Result.Err(problem(409, "this username is taken")) }
+    if !isRole(&body.role) { return Result.Err(problem(422, "role: must be admin or viewer")) }
+    local why = passwordProblem(&body.password)
+    if why.len > 0 { return Result.Err(problem(422, why)) }
+    local hash = String()
+    local (out, password) = (&hash, &body.password)
+    blocking(req.fiber(), || { *out = hashPassword(password) })
+    local refused: str = ""
+    local (no, name, role, made) = (&refused, &body.username, &body.role, &hash)
+    local at = sysClockNanos()
+    switch app.store.change(req.fiber(), |s: *State| -> bool {
+        *no = addUser(s, name, role, made, at)
+        return no.len == 0
+    }) {
+        case Result.Err(e) { return Result.Err(storeProblem(&e)) }
+        case Result.Ok(_) { }
+    }
+    if refused.len > 0 { return Result.Err(problem(409, refused)) }
+    return Result.Ok(empty(201))
+}
+
+/// `PATCH /api/v1/users/:name`
+export fn patchUser(app: *App, req: *Request) -> Result<Response, Problem> {
+    local grant = app.authorize(req, Scope.Admin)?
+    local body = req.json<Change>()?
+    local name = String(req.param("name"))
+    if name.equals(&app.admin.name) { return Result.Err(problem(409, "this account comes from the settings of the server")) }
+    if body.role.length() > 0 && !isRole(&body.role) { return Result.Err(problem(422, "role: must be admin or viewer")) }
+    if body.enabled.length() > 0 && !body.enabled.equals("true") && !body.enabled.equals("false") {
+        return Result.Err(problem(422, "enabled: must be \"true\" or \"false\""))
+    }
+    // Nobody locks themselves out.
+    if name.equals(&grant.user) && (body.enabled.equals("false") || body.role.equals("viewer")) {
+        return Result.Err(problem(409, "you cannot disable yourself or give up your own role"))
+    }
+    local hash = String()
+    if body.password.length() > 0 {
+        local why = passwordProblem(&body.password)
+        if why.len > 0 { return Result.Err(problem(422, why)) }
+        local (out, password) = (&hash, &body.password)
+        blocking(req.fiber(), || { *out = hashPassword(password) })
+    }
+    local (which, change, made) = (&name, &body, &hash)
+    switch app.store.change(req.fiber(), |s: *State| -> bool {
+        switch findUser(s, which) {
+            case Option.None { return false }
+            case Option.Some(u) {
+                if change.role.length() > 0 { u.role = change.role.clone() }
+                if change.enabled.length() > 0 { u.enabled = change.enabled.equals("true") }
+                if made.length() > 0 { u.hash = made.clone() }
+            }
+        }
+        // A new password or a disabled account ends what is logged in.
+        if made.length() > 0 || change.enabled.equals("false") { endSessionsOf(s, which) }
+        return true
+    }) {
+        case Result.Err(e) { return Result.Err(storeProblem(&e)) }
+        case Result.Ok(found) { return found ? Result.Ok(empty(204)) : Result.Err(problem(404, "no such user")) }
+    }
+}
+
+/// `DELETE /api/v1/users/:name`
+export fn deleteUser(app: *App, req: *Request) -> Result<Response, Problem> {
+    local grant = app.authorize(req, Scope.Admin)?
+    local name = String(req.param("name"))
+    if name.equals(&grant.user) { return Result.Err(problem(409, "you cannot delete yourself")) }
+    local which = &name
+    switch app.store.change(req.fiber(), |s: *State| removeUser(s, which)) {
+        case Result.Err(e) { return Result.Err(storeProblem(&e)) }
+        case Result.Ok(removed) { return removed ? Result.Ok(empty(204)) : Result.Err(problem(404, "no such user")) }
+    }
+}

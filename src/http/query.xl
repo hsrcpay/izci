@@ -14,6 +14,8 @@ const TAIL_POLL_MS = 500
 const TAIL_ROWS = 500
 /// A line goes out at least this often, so that proxies keep the connection.
 const TAIL_PING_NANOS = 15000000000
+/// How often the tail asks whether its reader may still read.
+const TAIL_CHECK_NANOS = 5000000000
 
 /// `POST /api/v1/query`
 export fn postQuery(app: *App, req: *Request) -> Result<Response, Problem> {
@@ -80,15 +82,21 @@ export fn getTail(app: *App, req: *Request) -> Result<Response, Problem> {
     q.limit = TAIL_ROWS + 1
     local ctx = req.fiber()
     local entry = app.store.newest()
-    return Result.Ok(events(move |w: *BodyWriter| { follow(app, ctx, w, q, entry) }))
+    return Result.Ok(events(move |w: *BodyWriter| { follow(app, req, w, q, entry) }))
 }
 
 /// Sends what comes in behind journal entry `entry` until the client is gone.
-fn follow(app: *App, ctx: *FiberContext, w: *BodyWriter, q: *Query, entry: u64) {
+fn follow(app: *App, req: *Request, w: *BodyWriter, q: *Query, entry: u64) {
+    local ctx = req.fiber()
     local sent = sysClockNanos()
+    local checked = sent
     w.write(": connected\n\n")
     while !ctx.cancelled() {
         ctx.sleepFor(TAIL_POLL_MS)
+        if sysClockNanos() - checked > TAIL_CHECK_NANOS {
+            if app.authorize(req, Scope.Query).isErr() { return }       // logged out, or the key is gone
+            checked = sysClockNanos()
+        }
         local news = app.store.since(&q.stream, entry)
         local pieces = Vec<Piece>()
         for r in news.parts {

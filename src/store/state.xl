@@ -43,6 +43,26 @@ export class ApiKey {
     created: i64
 }
 
+/// Who may log in to the dashboard with a password.
+@jsonable
+export class User {
+    name: String
+    role: String            // "admin" or "viewer"
+    hash: String            // of the password; see auth/password.xl
+    enabled: bool
+    created: i64
+    lastLogin: i64          // 0: never
+}
+
+/// A login to the dashboard. The token itself is only in the browser.
+@jsonable
+export class Session {
+    id: String              // SHA-256 of the token, in hex
+    user: String
+    stamp: String           // empty, or for the administrator of the settings: ties the session to the password
+    expires: i64
+}
+
 @jsonable
 export class State {
     format: i64
@@ -53,6 +73,8 @@ export class State {
     retired: Vec<Retired>
     retiredEntries: Vec<RetiredEntries>
     keys: Vec<ApiKey>
+    @optional users: Vec<User>          // not in a catalog of 0.1
+    @optional sessions: Vec<Session>
 }
 
 /// The state of a store without data. No object holds it: the first one has version 1.
@@ -115,6 +137,12 @@ export fn numberOf(name: *String) -> u64 {
     local second = nextState(&first, 7)
     assert!(second.version == 2 && second.retired.length() == 1 && !second.writer.equals(&first.writer))
     assert!(second.retired.get(0).name.equals("catalog/00000000000000000001") && second.retired.get(0).at == 7)
+}
+
+@test fn aCatalogWithoutUsersIsRead() {
+    local old = String("{\"format\":1,\"version\":3,\"writer\":\"x\",\"journalFrom\":2,\"segments\":[],\"retired\":[],\"retiredEntries\":[],\"keys\":[]}")
+    local s = parseState(&old).unwrap()
+    assert!(s.version == 3 && s.users.isEmpty() && s.sessions.isEmpty())
 }
 
 @test fn aStateOfTheFutureIsRefused() {

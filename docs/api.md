@@ -7,6 +7,7 @@ A 503 has `Retry-After`; the request can be sent again.
 
 Every route but `/health` and `/ready` needs a key, as `Authorization: Bearer <id>.<secret>` or as Basic with the id as the user name and
 the secret as the password. The administrator of the settings (`--admin-user`, `IZCI_ADMIN_PASSWORD`) works as Basic and may do everything.
+A login to the dashboard (below) works with its cookie instead.
 
 | Scope | Allows |
 |---|---|
@@ -20,6 +21,28 @@ A key without a scope or for other streams gets 403, a wrong one 401.
   secret is shown only here. Without `streams` the key is for all of them.
 - `GET /api/v1/keys` lists them without secrets.
 - `DELETE /api/v1/keys/<id>` gives 204, or 404. Another server on the same bucket takes up to a minute to notice.
+
+## Dashboard users
+
+People log in with a username and a password. A user has the role `admin` (everything) or `viewer` (the scope `query`). The
+administrator of the settings can always log in and is changed only in the settings.
+
+- `POST /api/v1/session` with `{"username":"ann","password":"..."}` gives `{"username","role","fromSettings"}` and the cookie
+  `izci_session` (HttpOnly, SameSite=Strict, Secure when `X-Forwarded-Proto` is `https`), for 7 days. 401 when the two do not belong
+  together, 429 after 10 failures for one name within 5 minutes, or when 4 passwords are being checked already.
+- `GET /api/v1/session` says who is logged in; `DELETE /api/v1/session` logs out.
+- `PUT /api/v1/session/password` with `{"current","password"}` changes one's own password.
+- `GET /api/v1/users`, `POST /api/v1/users` with `{"username","password","role"}`, `PATCH /api/v1/users/<name>` with any of `role`,
+  `password` and `enabled` (`"true"` or `"false"`), `DELETE /api/v1/users/<name>`. For admins.
+
+A request with the cookie that is not a `GET` needs the header `X-Izci: 1`. A new password, a disabled or a deleted account ends its
+sessions, and a running live tail with them within seconds. A password has 12 to 256 bytes; it is kept as scrypt (32 MiB, N=32768).
+With several servers on one bucket, another one takes up to a minute to know a new session or user.
+
+## The server
+
+`GET /api/v1/server`, for admins: `version`, `healthy`, `storage` (`disk` or `s3`), `location`, `endpoint`, and `settings`, a list of
+`{"flag","env","value","from"}` where `from` is `flag`, `env` or `default`. Secrets are not in it.
 
 ## Sending logs
 
@@ -110,5 +133,5 @@ came in through the server that is asked.
 ## Not built
 
 - Traces (`/v1/traces`), metrics and alerts.
-- Users with a password, sessions and the dashboard.
+- The dashboard itself.
 - Deleting a stream, percentiles, regular expressions, SQL.

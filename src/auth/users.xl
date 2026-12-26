@@ -1,0 +1,205 @@
+// Dashboard users and their sessions, as changes of the catalog state. A change returns why it was refused, or an empty text.
+from "std" import String, Vec, Option, Result, format, assert
+from "../store/index" import Session, State, User
+from "keys" import Admin, Grant, hashOf, randomHex
+from "password" import MIN_PASSWORD, MAX_PASSWORD
+
+const TOKEN_BYTES = 32
+const MAX_USERS = 500
+/// Logins of one user that live at the same time; the oldest makes room.
+const MAX_SESSIONS_OF_ONE = 20
+export const SESSION_SECONDS = 604800
+
+export fn isUserName(name: *String) -> bool {
+    if name.length() == 0 || name.length() > 64 { return false }
+    for c in name.asStr() {
+        if !(c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z' || c >= b'0' && c <= b'9' || c == b'.' || c == b'_' || c == b'-' || c == b'@') { return false }
+    }
+    return true
+}
+
+export fn isRole(role: *String) -> bool { return role.equals("admin") || role.equals("viewer") }
+
+/// Why a new password is not accepted, or an empty text.
+export fn passwordProblem(password: *String) -> str {
+    if password.length() < MIN_PASSWORD { return "password: must have at least 12 bytes" }
+    if password.length() > MAX_PASSWORD { return "password: must have at most 256 bytes" }
+    return ""
+}
+
+export fn findUser(state: *State, name: *String) -> Option<*User> {
+    for u in state.users { if u.name.equals(name) { return Option.Some(u) } }
+    return Option.None
+}
+
+export fn addUser(state: *State, name: *String, role: *String, hash: *String, now: i64) -> str {
+    if findUser(state, name).isSome() { return "this username is taken" }
+    if state.users.length() >= MAX_USERS { return "there are too many users" }
+    local u = User()
+    u.name = name.clone()
+    u.role = role.clone()
+    u.hash = hash.clone()
+    u.enabled = true
+    u.created = now
+    u.lastLogin = 0
+    state.users.push(u)
+    return ""
+}
+
+/// Whether there was one. Its sessions end.
+export fn removeUser(state: *State, name: *String) -> bool {
+    for u, i in state.users {
+        if u.name.equals(name) {
+            state.users.remove(i)
+            endSessionsOf(state, name)
+            return true
+        }
+    }
+    return false
+}
+
+/// Ends the sessions of the users with a password of this name, not those of the administrator of the settings.
+export fn endSessionsOf(state: *State, name: *String) {
+    local i: usize = 0
+    while i < state.sessions.length() {
+        local s = state.sessions.get(i)
+        if s.stamp.length() == 0 && s.user.equals(name) { state.sessions.remove(i) }
+        else { i += 1 }
+    }
+}
+
+/// A token for the browser; `addSession` takes what is kept of it.
+export fn newToken() -> String { return randomHex(TOKEN_BYTES) }
+
+/// Records a login. `admin` is given when it is the administrator of the settings who logs in.
+export fn addSession(state: *State, user: *String, token: *String, admin: Option<*Admin>, now: i64) {
+    local i: usize = 0
+    local ofThisUser: usize = 0
+    while i < state.sessions.length() {
+        local s = state.sessions.get(i)
+        if s.expires <= now {
+            state.sessions.remove(i)
+            continue
+        }
+        if s.user.equals(user) { ofThisUser += 1 }
+        i += 1
+    }
+    i = 0
+    while ofThisUser >= MAX_SESSIONS_OF_ONE && i < state.sessions.length() {
+        if state.sessions.get(i).user.equals(user) {
+            state.sessions.remove(i)        // the oldest is first
+            ofThisUser -= 1
+        } else { i += 1 }
+    }
+    local s = Session()
+    s.id = hashOf(token)
+    s.user = user.clone()
+    s.stamp = String()
+    switch admin {
+        case Option.Some(a) { s.stamp = stampOf(token, a) }
+        case Option.None {
+            switch findUser(state, user) {
+                case Option.Some(u) { u.lastLogin = now }
+                case Option.None { }
+            }
+        }
+    }
+    s.expires = now + SESSION_SECONDS * 1000000000
+    state.sessions.push(s)
+}
+
+/// Whether there was one.
+export fn removeSession(state: *State, token: *String) -> bool {
+    local id = hashOf(token)
+    for s, i in state.sessions {
+        if s.id.equals(&id) {
+            state.sessions.remove(i)
+            return true
+        }
+    }
+    return false
+}
+
+/// What the holder of a session token may do; `None` when the session is over.
+export fn grantOfSession(admin: *Admin, state: *State, token: *String, now: i64) -> Option<Grant> {
+    local id = hashOf(token)
+    for s in state.sessions {
+        if !s.id.equals(&id) || s.expires <= now { continue }
+        local role = String("viewer")
+        if s.stamp.length() > 0 {
+            if !s.user.equals(&admin.name) || !s.stamp.equals(&stampOf(token, admin)) { return Option.None }
+            role = String("admin")
+        } else {
+            switch findUser(state, &s.user) {
+                case Option.Some(u) {
+                    if !u.enabled { return Option.None }
+                    role = u.role.clone()
+                }
+                case Option.None { return Option.None }
+            }
+        }
+        return Option.Some(grantOfRole(&s.user, &role))
+    }
+    return Option.None
+}
+
+fn grantOfRole(user: *String, role: *String) -> Grant {
+    local g = Grant { user: user.clone(), scopes: Vec<String>(), streams: Vec<String>() }
+    g.scopes.push(String(role.equals("admin") ? "admin" : "query"))
+    return g
+}
+
+/// Without the token nobody can try passwords against this, although the hash in it is a fast one.
+fn stampOf(token: *String, admin: *Admin) -> String { return hashOf(&format("{}.{}", token, &admin.secretHash)) }
+
+#if test
+from "keys" import Scope, adminOf
+from "../store/index" import emptyState
+
+@test fn aSessionLivesAsLongAsItsUser() {
+    local admin = adminOf(&String("admin"), &String("a long password"))
+    local state = emptyState()
+    local (ann, viewer) = (String("ann"), String("viewer"))
+    assert!(addUser(&state, &ann, &viewer, &String("h"), 1).len == 0 && addUser(&state, &ann, &viewer, &String("h"), 1).len > 0)
+    local token = newToken()
+    addSession(&state, &ann, &token, Option.None, 100)
+    local grant = grantOfSession(&admin, &state, &token, 101).unwrap()
+    assert!(grant.user.equals("ann") && grant.allows(Scope.Query) && !grant.allows(Scope.Admin) && !grant.allows(Scope.Ingest))
+    assert!(findUser(&state, &ann).unwrap().lastLogin == 100)
+    assert!(grantOfSession(&admin, &state, &newToken(), 101).isNone())
+    assert!(grantOfSession(&admin, &state, &token, 100 + SESSION_SECONDS * 1000000000).isNone())
+    findUser(&state, &ann).unwrap().enabled = false
+    assert!(grantOfSession(&admin, &state, &token, 101).isNone())
+    findUser(&state, &ann).unwrap().enabled = true
+    assert!(removeUser(&state, &ann) && !removeUser(&state, &ann) && state.sessions.isEmpty())
+}
+
+@test fn theSettingsAdministratorIsLoggedOutByANewPassword() {
+    local admin = adminOf(&String("admin"), &String("a long password"))
+    local changed = adminOf(&String("admin"), &String("another password"))
+    local state = emptyState()
+    local token = newToken()
+    addSession(&state, &String("admin"), &token, Option.Some(&admin), 1)
+    assert!(grantOfSession(&admin, &state, &token, 2).unwrap().allows(Scope.Admin))
+    assert!(grantOfSession(&changed, &state, &token, 2).isNone())
+    endSessionsOf(&state, &String("admin"))
+    assert!(state.sessions.length() == 1)                   // it is not a user with a password
+    assert!(removeSession(&state, &token) && grantOfSession(&admin, &state, &token, 2).isNone())
+}
+
+@test fn oneUserHasALimitedNumberOfSessions() {
+    local state = emptyState()
+    local first = newToken()
+    local admin = adminOf(&String("admin"), &String("a long password"))
+    addSession(&state, &String("admin"), &first, Option.Some(&admin), 1)
+    for i in 0..MAX_SESSIONS_OF_ONE { addSession(&state, &String("admin"), &newToken(), Option.Some(&admin), 2) }
+    assert!(state.sessions.length() == MAX_SESSIONS_OF_ONE as usize)
+    assert!(grantOfSession(&admin, &state, &first, 3).isNone())
+}
+
+@test fn namesRolesAndPasswords() {
+    assert!(isUserName(&String("a.b@c-d_e")) && !isUserName(&String("a b")) && !isUserName(&String()))
+    assert!(isRole(&String("viewer")) && !isRole(&String("root")))
+    assert!(passwordProblem(&String("short")).len > 0 && passwordProblem(&String("long enough now")).len == 0)
+}
+#endif

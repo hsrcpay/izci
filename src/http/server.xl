@@ -1,0 +1,29 @@
+// What the server says about itself to administrators: where the data is and how it is set up.
+from "std" import String, Result, JsonWriter
+from "github.com/hasirciogluhq/xl-web" import Problem, Request, Response
+from "../auth/keys" import Scope
+from "../name" import VERSION
+from "app" import App, jsonText
+
+/// `GET /api/v1/server`
+export fn getServer(app: *App, req: *Request) -> Result<Response, Problem> {
+    app.authorize(req, Scope.Admin)?
+    local w = JsonWriter()
+    w.beginObject()
+    w.key("version")
+    w.valueString(VERSION)
+    w.key("healthy")
+    w.valueBool(app.store.isHealthy())
+    w.key("storage")
+    w.valueString(app.info.storage.asStr())
+    w.key("location")
+    w.valueString(app.info.location.asStr())
+    w.key("endpoint")
+    w.valueString(app.info.endpoint.asStr())
+    w.endObject()
+    local out = w.out.slice(0, w.out.length() - 1)      // without the closing brace: the settings are JSON already
+    out.append(",\"settings\":")
+    out.append(&app.info.settings)
+    out.append("}")
+    return Result.Ok(jsonText(200, out))
+}

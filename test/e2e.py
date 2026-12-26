@@ -212,6 +212,7 @@ def api(program, args, env):
 
     keys(server)
     tail(server)
+    dashboard(server)
     server.stop()
 
     again = Server(program, args, env).wait()
@@ -235,6 +236,65 @@ def keys(server):
     check(made["key"]["id"] in listed and made["secret"] not in listed and "hash" not in listed, "the list of keys")
     check(server.call("DELETE", "/api/v1/keys/" + made["key"]["id"])[0] == 204, "removing a key")
     check(server.send([], key=bearer)[0] == 401, "a removed key")
+
+
+def login(server, username, password):
+    """The answer and the cookie of a login."""
+    c = http.client.HTTPConnection("127.0.0.1", server.port, timeout=30)
+    c.request("POST", "/api/v1/session", json.dumps({"username": username, "password": password}), {"Content-Type": "application/json"})
+    r = c.getresponse()
+    data = r.read()
+    cookie = r.getheader("Set-Cookie") or ""
+    c.close()
+    return r.status, data, cookie
+
+
+def dashboard(server):
+    def as_cookie(cookie, method, path, body=None, izci="1"):
+        return server.call(method, path, body, key="", headers={"Cookie": cookie, **({"X-Izci": izci} if izci else {})})
+
+    check(login(server, "admin", "wrong password here")[0] == 401, "a wrong password")
+    status, data, header = login(server, "admin", PASSWORD)
+    check((status, json.loads(data)["role"]) == (200, "admin"), f"the login of the administrator: {status} {data}")
+    check("HttpOnly" in header and "SameSite=Strict" in header and "Secure" not in header, f"the cookie: {header}")
+    admin = header.split(";")[0]
+    check(as_cookie(admin, "GET", "/api/v1/session")[0] == 200 and as_cookie(admin, "GET", "/api/v1/users")[0] == 200, "a session")
+    status, data = as_cookie(admin, "GET", "/api/v1/server")
+    about = json.loads(data)
+    check(status == 200 and about["storage"] in ("disk", "s3") and PASSWORD not in data.decode(), f"about the server: {data}")
+    check(any(s["flag"] == "--storage" for s in about["settings"]), "the settings")
+
+    ann = {"username": "ann", "password": "ann's long password", "role": "viewer"}
+    check(as_cookie(admin, "POST", "/api/v1/users", ann, izci="")[0] == 403, "a change without the header")
+    check(as_cookie(admin, "POST", "/api/v1/users", ann)[0] == 201, "a new user")
+    check(as_cookie(admin, "POST", "/api/v1/users", ann)[0] == 409, "the same user again")
+    check(as_cookie(admin, "POST", "/api/v1/users", {**ann, "username": "bo", "password": "short"})[0] == 422, "a short password")
+    listed = as_cookie(admin, "GET", "/api/v1/users")[1].decode()
+    check('"ann"' in listed and "scrypt" not in listed, f"the users: {listed}")
+
+    status, _, header = login(server, "ann", ann["password"])
+    check(status == 200, "the login of a viewer")
+    viewer = header.split(";")[0]
+    query = {"stream": "web", "from": stamp(-86400), "to": stamp(86400), "limit": 1}
+    check(as_cookie(viewer, "POST", "/api/v1/query", query)[0] == 200, "a viewer reads")
+    check(as_cookie(viewer, "GET", "/api/v1/users")[0] == 403 and as_cookie(viewer, "GET", "/api/v1/server")[0] == 403, "and only reads")
+
+    new = {"current": ann["password"], "password": "another long password"}
+    check(as_cookie(viewer, "PUT", "/api/v1/session/password", {**new, "current": "no"})[0] == 422, "the old password is asked")
+    check(as_cookie(viewer, "PUT", "/api/v1/session/password", new)[0] == 204, "one's own password")
+    check(as_cookie(viewer, "GET", "/api/v1/session")[0] == 401, "a new password ends the sessions")
+    check(login(server, "ann", ann["password"])[0] == 401, "the old password")
+    viewer = login(server, "ann", new["password"])[2].split(";")[0]
+    check(as_cookie(admin, "PATCH", "/api/v1/users/ann", {"enabled": "false"})[0] == 204, "disabling")
+    check(as_cookie(viewer, "GET", "/api/v1/session")[0] == 401 and login(server, "ann", new["password"])[0] == 401, "a disabled user")
+    check(as_cookie(admin, "DELETE", "/api/v1/users/ann")[0] == 204 and as_cookie(admin, "DELETE", "/api/v1/users/ann")[0] == 404, "deleting")
+
+    for _ in range(10):
+        check(login(server, "guess", "not the password")[0] == 401, "guessing")
+    check(login(server, "guess", "not the password")[0] == 429, "too many guesses")
+
+    check(as_cookie(admin, "DELETE", "/api/v1/session")[0] == 204, "logging out")
+    check(as_cookie(admin, "GET", "/api/v1/session")[0] == 401, "a session that was ended")
 
 
 def tail(server):
