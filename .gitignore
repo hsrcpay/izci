@@ -2,3 +2,7 @@
 xlang.local.toml
 /build/
 /data/
+/src/dashboard/
+/ui/node_modules/
+/ui/dist/
+/ui/.tanstack/

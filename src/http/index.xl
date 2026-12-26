@@ -2,6 +2,7 @@
 from "github.com/hasirciogluhq/xl-web" import Decompress, Next, Problem, Request, Response, Router, compress, problem, recover, secureHeaders, text
 from "std" import Result
 from "app" import App, failures
+from "dashboard" import dashboardFile
 from "ingest" import postOtlp, postRecords
 from "keys" import deleteKey, getKeys, postKey
 from "query" import getStreams, getTail, postQuery
@@ -10,6 +11,7 @@ from "session" import deleteSession, getSession, postSession, putPassword
 from "users" import deleteUser, getUsers, patchUser, postUser
 
 export { App, ServerInfo } from "app"
+export { loadDashboard } from "dashboard"
 
 /// Adds the layers and the routes. `maxBody` bounds a request body after it is unpacked. `app` outlives the router.
 export fn addRoutes(router: *Router, app: *App, maxBody: usize) {
@@ -36,6 +38,8 @@ export fn addRoutes(router: *Router, app: *App, maxBody: usize) {
     router.patch("/api/v1/users/:name", move |req: *Request| patchUser(app, req))
     router.delete("/api/v1/users/:name", move |req: *Request| deleteUser(app, req))
     router.get("/api/v1/server", move |req: *Request| getServer(app, req))
+    router.get("/", move |req: *Request| dashboardFile(&app.dashboard, req))
+    router.get("/*path", move |req: *Request| dashboardFile(&app.dashboard, req))
     router.get("/health", |req: *Request| "ok\n")
     router.get("/ready", move |req: *Request| -> Result<Response, Problem> {
         if app.store.isHealthy() { return Result.Ok(text("ok\n")) }

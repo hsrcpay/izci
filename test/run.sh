@@ -9,9 +9,13 @@ trap '[ -n "$server" ] && kill "$server"; rm -rf "$work"' EXIT
 fail=0
 
 xl pkg install || exit 1
+
+echo "== the dashboard"
+# Its files become part of the program, so it is built first.
+(cd ui && bun install --frozen-lockfile && bun run build && bun run typecheck && bun run test) || exit 1
 echo "== inline tests"
 # A file also runs the tests of the files it imports, so these cover all of src.
-timeout 600 xl test --test -q src/config.xl src/auth/keys.xl src/auth/password.xl src/auth/users.xl src/auth/throttle.xl src/store/state.xl src/ingest/otlp.xl src/query/index.xl src/store/upkeep.xl || fail=1
+timeout 600 xl test --test -q src/config.xl src/auth/keys.xl src/auth/password.xl src/auth/users.xl src/auth/throttle.xl src/store/state.xl src/ingest/otlp.xl src/query/index.xl src/store/upkeep.xl src/http/dashboard.xl || fail=1
 
 echo "== the program"
 xl build -O2 -o "$work/izci" src/main.xl || exit 1

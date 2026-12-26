@@ -7,7 +7,7 @@ from "github.com/hasirciogluhq/xl-web" import Router, Server
 from "auth/keys" import adminOf
 from "auth/throttle" import Throttle
 from "config" import Config, addSettings, readConfig
-from "http/index" import App, ServerInfo, addRoutes
+from "http/index" import App, ServerInfo, addRoutes, loadDashboard
 from "name" import NAME, VERSION
 from "store/index" import Disk, Objects, S3, S3Settings, Store, StoreError, describe, openDisk
 
@@ -76,6 +76,7 @@ fn serveFrom(objects: Objects, config: *Config, log: *Logger) -> i32 {
     app.queryTimeoutMs = config.queryTimeoutMs
     app.throttle = Throttle()
     app.info = infoOf(config)
+    app.dashboard = loadDashboard()
     local router = Router()
     addRoutes(&router, &app, config.maxBody)
     local server = Server(&router)

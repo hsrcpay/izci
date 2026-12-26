@@ -133,5 +133,4 @@ came in through the server that is asked.
 ## Not built
 
 - Traces (`/v1/traces`), metrics and alerts.
-- The dashboard itself.
 - Deleting a stream, percentiles, regular expressions, SQL.

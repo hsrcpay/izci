@@ -3,12 +3,13 @@
 An observability server in [xlang](https://github.com/hasirciogluhq/xlang). It takes logs in over HTTP, keeps them on a disk or in an S3
 bucket, and searches them. One program, no database.
 
-Logs work. Traces, metrics, alerts and the dashboard are not built yet.
+Logs work, with a dashboard in the browser. Traces, metrics and alerts are not built yet.
 
 ## Start
 
 ```sh
 xl pkg install
+(cd ui && bun install && bun run build)      # the dashboard, with https://bun.com; its files become part of the program
 xl build -O2 -o build/izci src/main.xl
 IZCI_ADMIN_PASSWORD=at-least-16-characters build/izci --data-dir ./data
 ```
@@ -23,6 +24,8 @@ curl -u admin:at-least-16-characters localhost:8000/api/v1/query \
 ```
 
 An answer to a request with logs means that they are stored: a crash after it loses nothing.
+
+Then the dashboard is at http://localhost:8000. Log in as `admin` with that password.
 
 ## Documents
 
