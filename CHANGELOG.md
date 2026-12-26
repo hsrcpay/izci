@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/hsrcpay/izci/compare/v0.5.0...v0.6.0) (2026-12-26)
+
+
+### Features
+
+* metrics screen in the dashboard ([#12](https://github.com/hsrcpay/izci/issues/12)) ([a033b20](https://github.com/hsrcpay/izci/commit/a033b2013d758088a7b91c2526b6650dad8c90ca))
+
 ## [0.5.0](https://github.com/hsrcpay/izci/compare/v0.4.0...v0.5.0) (2026-12-26)
 
 
