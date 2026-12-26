@@ -1,8 +1,8 @@
-import { HardDriveIcon, KeyRoundIcon, ScrollTextIcon, UsersIcon, WaypointsIcon } from "lucide-react"
+import { ChartLineIcon, HardDriveIcon,KeyRoundIcon, ScrollTextIcon, UsersIcon, WaypointsIcon } from "lucide-react"
 
 /** The pages of the dashboard. A page without a server behind it has no place here. */
 export const NAV = [
-  { label: "Explore", adminOnly: false, items: [{ to: "/logs", title: "Logs", icon: ScrollTextIcon }, { to: "/traces", title: "Traces", icon: WaypointsIcon }] },
+  { label: "Explore", adminOnly: false, items: [{ to: "/logs", title: "Logs", icon: ScrollTextIcon }, { to: "/traces", title: "Traces", icon: WaypointsIcon }, { to: "/metrics", title: "Metrics", icon: ChartLineIcon }] },
   {
     label: "Administration",
     adminOnly: true,
