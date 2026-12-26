@@ -18,6 +18,9 @@ export function SiteHeader() {
   const [open, setOpen] = React.useState(false)
   const pages = NAV.filter((g) => !g.adminOnly || me.role === "admin").flatMap((g) => [...g.items])
 
+  // A page below one of these, such as a trace, has its own heading.
+  const page = pages.find((p) => path === p.to || path.startsWith(`${p.to}/`))
+
   React.useEffect(() => {
     const on = (e: KeyboardEvent) => {
       if (e.key === "k" && (e.metaKey || e.ctrlKey)) {
@@ -36,7 +39,7 @@ export function SiteHeader() {
       <Breadcrumb className="min-w-0">
         <BreadcrumbList className="flex-nowrap">
           <BreadcrumbItem>
-            <h1><BreadcrumbPage>{pages.find((p) => p.to === path)?.title}</BreadcrumbPage></h1>
+            {page && path === page.to ? <h1><BreadcrumbPage>{page.title}</BreadcrumbPage></h1> : <BreadcrumbPage>{page?.title}</BreadcrumbPage>}
           </BreadcrumbItem>
         </BreadcrumbList>
       </Breadcrumb>

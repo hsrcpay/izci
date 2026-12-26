@@ -16,6 +16,8 @@ import { Route as AppApiKeysRouteImport } from './routes/_app/api-keys'
 import { Route as AppLogsRouteImport } from './routes/_app/logs'
 import { Route as AppStorageRouteImport } from './routes/_app/storage'
 import { Route as AppUsersRouteImport } from './routes/_app/users'
+import { Route as AppTracesIndexRouteImport } from './routes/_app/traces.index'
+import { Route as AppTracesTraceIdRouteImport } from './routes/_app/traces.$traceId'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -51,6 +53,16 @@ const AppUsersRoute = AppUsersRouteImport.update({
   path: '/users',
   getParentRoute: () => AppRoute,
 } as any)
+const AppTracesIndexRoute = AppTracesIndexRouteImport.update({
+  id: '/traces/',
+  path: '/traces/',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppTracesTraceIdRoute = AppTracesTraceIdRouteImport.update({
+  id: '/traces/$traceId',
+  path: '/traces/$traceId',
+  getParentRoute: () => AppRoute,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -59,6 +71,8 @@ export interface FileRoutesByFullPath {
   '/logs': typeof AppLogsRoute
   '/storage': typeof AppStorageRoute
   '/users': typeof AppUsersRoute
+  '/traces/$traceId': typeof AppTracesTraceIdRoute
+  '/traces/': typeof AppTracesIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -67,6 +81,8 @@ export interface FileRoutesByTo {
   '/logs': typeof AppLogsRoute
   '/storage': typeof AppStorageRoute
   '/users': typeof AppUsersRoute
+  '/traces/$traceId': typeof AppTracesTraceIdRoute
+  '/traces': typeof AppTracesIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -77,12 +93,30 @@ export interface FileRoutesById {
   '/_app/logs': typeof AppLogsRoute
   '/_app/storage': typeof AppStorageRoute
   '/_app/users': typeof AppUsersRoute
+  '/_app/traces/$traceId': typeof AppTracesTraceIdRoute
+  '/_app/traces/': typeof AppTracesIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/login' | '/api-keys' | '/logs' | '/storage' | '/users'
+  fullPaths:
+    | '/'
+    | '/login'
+    | '/api-keys'
+    | '/logs'
+    | '/storage'
+    | '/users'
+    | '/traces/$traceId'
+    | '/traces/'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/login' | '/api-keys' | '/logs' | '/storage' | '/users'
+  to:
+    | '/'
+    | '/login'
+    | '/api-keys'
+    | '/logs'
+    | '/storage'
+    | '/users'
+    | '/traces/$traceId'
+    | '/traces'
   id:
     | '__root__'
     | '/'
@@ -92,6 +126,8 @@ export interface FileRouteTypes {
     | '/_app/logs'
     | '/_app/storage'
     | '/_app/users'
+    | '/_app/traces/$traceId'
+    | '/_app/traces/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -151,6 +187,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppUsersRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/traces/': {
+      id: '/_app/traces/'
+      path: '/traces'
+      fullPath: '/traces/'
+      preLoaderRoute: typeof AppTracesIndexRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/traces/$traceId': {
+      id: '/_app/traces/$traceId'
+      path: '/traces/$traceId'
+      fullPath: '/traces/$traceId'
+      preLoaderRoute: typeof AppTracesTraceIdRouteImport
+      parentRoute: typeof AppRoute
+    }
   }
 }
 
@@ -159,6 +209,8 @@ interface AppRouteChildren {
   AppLogsRoute: typeof AppLogsRoute
   AppStorageRoute: typeof AppStorageRoute
   AppUsersRoute: typeof AppUsersRoute
+  AppTracesTraceIdRoute: typeof AppTracesTraceIdRoute
+  AppTracesIndexRoute: typeof AppTracesIndexRoute
 }
 
 const AppRouteChildren: AppRouteChildren = {
@@ -166,6 +218,8 @@ const AppRouteChildren: AppRouteChildren = {
   AppLogsRoute: AppLogsRoute,
   AppStorageRoute: AppStorageRoute,
   AppUsersRoute: AppUsersRoute,
+  AppTracesTraceIdRoute: AppTracesTraceIdRoute,
+  AppTracesIndexRoute: AppTracesIndexRoute,
 }
 
 const AppRouteWithChildren = AppRoute._addFileChildren(AppRouteChildren)

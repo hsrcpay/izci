@@ -3,7 +3,7 @@
 An observability server in [xlang](https://github.com/hasirciogluhq/xlang). It takes logs and traces in over HTTP, keeps them on a disk or in an S3
 bucket, and searches them. One program, no database.
 
-Logs and traces work. The dashboard in the browser shows logs. Metrics and alerts are not built yet.
+Logs and traces work. The dashboard in the browser shows both. Metrics and alerts are not built yet.
 
 ## Start
 
