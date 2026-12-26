@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/hsrcpay/izci/compare/v0.4.0...v0.5.0) (2026-12-26)
+
+
+### Features
+
+* take in, store and query metrics ([#10](https://github.com/hsrcpay/izci/issues/10)) ([7b53b80](https://github.com/hsrcpay/izci/commit/7b53b8097a476565b9673e48108c61b6aa6a7f68))
+
 ## [0.4.0](https://github.com/hsrcpay/izci/compare/v0.3.0...v0.4.0) (2026-12-26)
 
 
