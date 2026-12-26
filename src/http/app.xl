@@ -3,7 +3,7 @@ from "std" import String, Vec, Option, Result, format, sysClockNanos
 from "github.com/hasirciogluhq/xl-log" import Logger, error, field
 from "github.com/hasirciogluhq/xl-web" import Next, Problem, Request, Response, bytes, problem
 from "../alert/index" import Alerts
-from "../auth/keys" import Admin, Grant, Scope, grantOf, scopeName, splitToken
+from "../auth/keys" import Admin, Grant, Scope, grantOf, scopeName, senderGrantOf, splitToken
 from "../auth/throttle" import Throttle
 from "../auth/users" import grantOfSession
 from "dashboard" import Dashboard
@@ -29,6 +29,7 @@ export class App {
     log: *Logger
     rules: *Rules
     admin: Admin
+    sender: Admin               // may only send; without a name there is none
     queryTimeoutMs: i64
     throttle: Throttle          // of the logins
     info: ServerInfo
@@ -46,6 +47,7 @@ impl App {
         if given.isSome() {
             local (id, secret) = given.unwrap()
             grant = grantOf(&self.admin, &state.get().keys, &id, &secret)
+            if grant.isNone() { grant = senderGrantOf(&self.sender, &id, &secret) }
             if grant.isNone() { return Result.Err(problem(401, "the API key is not valid")) }
         } else {
             local token = req.cookie(SESSION_COOKIE)

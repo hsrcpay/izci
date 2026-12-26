@@ -21,6 +21,7 @@ Each setting is a flag and an environment variable; the flag wins. `izci --help`
 | `--query-timeout` | `IZCI_QUERY_TIMEOUT` | `30s` | |
 | `--redact-fields` | `IZCI_REDACT_FIELDS` | `password,secret,...` | names, compared without case |
 | `--admin-user` | `IZCI_ADMIN_USER` | `admin` | |
+| `--ingest-user` | `IZCI_INGEST_USER` | `ingest` | see `IZCI_INGEST_PASSWORD` |
 | `--alert-interval` | `IZCI_ALERT_INTERVAL` | `30s` | how often alerts are checked; 0 to not check them on this server |
 | `--alert-allow-private` | `IZCI_ALERT_ALLOW_PRIVATE` | off | notifications may go to addresses inside the network |
 | `--log-level` | `IZCI_LOG_LEVEL` | `info` | |
@@ -31,7 +32,13 @@ Secrets are variables only, because the arguments of a process can be read by ot
 | Variable | |
 |---|---|
 | `IZCI_ADMIN_PASSWORD` | required, at least 16 characters |
+| `IZCI_INGEST_PASSWORD` | optional, at least 16 characters; with `--ingest-user` it may send data (scope `ingest`) and nothing else |
 | `IZCI_S3_ACCESS_KEY`, `IZCI_S3_SECRET_KEY` | required with `--storage s3` |
+
+## Container
+
+The `Dockerfile` builds the dashboard and the program. The container listens on port 8000 and runs as the user with id 10001. With
+`--storage disk` it keeps its data in `/data`; a volume mounted there must be writable by that user.
 
 There is no HTTPS: put a proxy in front.
 

@@ -1,0 +1,6 @@
+.git
+.xlang
+data
+src/dashboard
+ui/node_modules
+ui/dist
