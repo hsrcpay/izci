@@ -74,6 +74,7 @@ fn serveFrom(objects: Objects, config: *Config, log: *Logger) -> i32 {
     app.log = log
     app.rules = &config.rules
     app.admin = adminOf(&config.adminName, &config.adminPassword)
+    app.sender = adminOf(&config.ingestName, &config.ingestPassword)
     app.queryTimeoutMs = config.queryTimeoutMs
     app.throttle = Throttle()
     app.info = infoOf(config)

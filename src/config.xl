@@ -9,7 +9,7 @@ from "name" import ENV_PREFIX
 from "store/index" import S3Settings, StoreSettings
 
 const MIN_PASSWORD = 16
-const SHOWN = "listen,threads,max-body,storage,data-dir,s3-endpoint,s3-region,s3-bucket,s3-prefix,s3-path-style,flush-interval,memory-limit,retention-days,query-threads,query-timeout,redact-fields,admin-user,alert-interval,alert-allow-private,log-level,log-format"
+const SHOWN = "listen,threads,max-body,storage,data-dir,s3-endpoint,s3-region,s3-bucket,s3-prefix,s3-path-style,flush-interval,memory-limit,retention-days,query-threads,query-timeout,redact-fields,admin-user,ingest-user,alert-interval,alert-allow-private,log-level,log-format"
 const FLUSH_DISK_MS = 50
 /// A write to S3 costs money and time, so more requests share one.
 const FLUSH_S3_MS = 1000
@@ -26,6 +26,8 @@ export class Config {
     queryTimeoutMs: i64
     adminName: String
     adminPassword: String
+    ingestName: String          // empty without IZCI_INGEST_PASSWORD
+    ingestPassword: String
     alertIntervalMs: i64        // 0: alerts are not checked
     alertAllowPrivate: bool
     logLevel: Level
@@ -54,12 +56,13 @@ export fn addSettings(cmd: *Cmd) {
     setting(cmd, "--redact-fields <names>", "REDACT_FIELDS", "Fields whose values are not stored, separated by commas")
         .default("password,secret,authorization,cookie,card_number,cardNumber,pan,cvv,cvc")
     setting(cmd, "--admin-user <name>", "ADMIN_USER", "Name of the administrator").default("admin")
+    setting(cmd, "--ingest-user <name>", "INGEST_USER", "Name of the sender whose password is IZCI_INGEST_PASSWORD").default("ingest")
     setting(cmd, "--alert-interval <time>", "ALERT_INTERVAL", "How often the alerts are checked; 0 to not check them here").duration().default("30s")
     setting(cmd, "--alert-allow-private", "ALERT_ALLOW_PRIVATE", "Notifications may go to addresses inside the network")
     setting(cmd, "--log-level <level>", "LOG_LEVEL", "Least important lines of its own log").choices("debug|info|warn|error").default("info")
     setting(cmd, "--log-format <format>", "LOG_FORMAT", "Form of its own log").choices("json|text").default("json")
-    cmd.epilog(format("Secrets are read from the environment only:\n  {}ADMIN_PASSWORD   password of the administrator, at least {} characters\n  {}S3_ACCESS_KEY    access key of the bucket\n  {}S3_SECRET_KEY    secret key of the bucket",
-        ENV_PREFIX, MIN_PASSWORD, ENV_PREFIX, ENV_PREFIX).asStr())
+    cmd.epilog(format("Secrets are read from the environment only:\n  {}ADMIN_PASSWORD   password of the administrator, at least {} characters\n  {}INGEST_PASSWORD  password that may only send data, as long; optional\n  {}S3_ACCESS_KEY    access key of the bucket\n  {}S3_SECRET_KEY    secret key of the bucket",
+        ENV_PREFIX, MIN_PASSWORD, ENV_PREFIX, ENV_PREFIX, ENV_PREFIX).asStr())
 }
 
 fn secret(name: str) -> String { return environment(&format("{}{}", ENV_PREFIX, name)).unwrapOr(String()) }
@@ -95,6 +98,15 @@ export fn readConfig(ctx: *Context) -> Result<Config, String> {
     c.adminPassword = secret("ADMIN_PASSWORD")
     if c.adminPassword.length() < MIN_PASSWORD {
         return Result.Err(format("{}ADMIN_PASSWORD must be set to at least {} characters", ENV_PREFIX, MIN_PASSWORD))
+    }
+    c.ingestName = String()
+    c.ingestPassword = secret("INGEST_PASSWORD")
+    if c.ingestPassword.length() > 0 {
+        if c.ingestPassword.length() < MIN_PASSWORD { return Result.Err(format("{}INGEST_PASSWORD must have at least {} characters", ENV_PREFIX, MIN_PASSWORD)) }
+        c.ingestName = ctx.get("ingest-user")
+        if c.ingestName.length() == 0 || c.ingestName.contains(":") || c.ingestName.equals(&c.adminName) {
+            return Result.Err(String("--ingest-user must be a name without `:` other than --admin-user"))
+        }
     }
     c.alertIntervalMs = ctx.duration("alert-interval")
     if c.alertIntervalMs != 0 && (c.alertIntervalMs < 1000 || c.alertIntervalMs > 3600000) { return Result.Err(String("--alert-interval must be 0, or 1s to 1h")) }

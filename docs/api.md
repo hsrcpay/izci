@@ -7,6 +7,7 @@ A 503 has `Retry-After`; the request can be sent again.
 
 Every route but `/health` and `/ready` needs a key, as `Authorization: Bearer <id>.<secret>` or as Basic with the id as the user name and
 the secret as the password. The administrator of the settings (`--admin-user`, `IZCI_ADMIN_PASSWORD`) works as Basic and may do everything.
+The sender of the settings (`--ingest-user`, `IZCI_INGEST_PASSWORD`) works as Basic too, with the scope `ingest` only.
 A login to the dashboard (below) works with its cookie instead.
 
 | Scope | Allows |

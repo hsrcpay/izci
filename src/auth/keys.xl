@@ -45,6 +45,15 @@ impl Grant {
     }
 }
 
+/// The sender of the configuration: a name and a password that may only send. With an empty name there is none.
+export fn senderGrantOf(sender: *Admin, id: *String, secret: *String) -> Option<Grant> {
+    local hash = hashOf(secret)
+    if sender.name.length() == 0 || !id.equals(&sender.name) || !sameHash(&hash, &sender.secretHash) { return Option.None }
+    local grant = Grant { user: String(), scopes: Vec<String>(), streams: Vec<String>() }
+    grant.scopes.push(String("ingest"))
+    return Option.Some(grant)
+}
+
 /// The grant of an id and a secret; `None` when they do not belong together.
 export fn grantOf(admin: *Admin, keys: *Vec<ApiKey>, id: *String, secret: *String) -> Option<Grant> {
     local hash = hashOf(secret)
@@ -160,6 +169,15 @@ fn texts(a: str) -> Vec<String> {
     local none = Vec<ApiKey>()
     local grant = grantOf(&admin, &none, &String("admin"), &String("a long password")).unwrap()
     assert!(grant.allows(Scope.Ingest) && grant.allows(Scope.Query) && grant.allows(Scope.Admin) && grant.mayUse(&String("x")))
+}
+
+@test fn theSenderMayOnlySend() {
+    local sender = adminOf(&String("ingest"), &String("a long password"))
+    local grant = senderGrantOf(&sender, &String("ingest"), &String("a long password")).unwrap()
+    assert!(grant.allows(Scope.Ingest) && !grant.allows(Scope.Query) && !grant.allows(Scope.Admin) && grant.mayUse(&String("x")))
+    assert!(senderGrantOf(&sender, &String("ingest"), &String("wrong")).isNone())
+    local none = adminOf(&String(), &String())
+    assert!(senderGrantOf(&none, &String(), &String()).isNone())
 }
 
 @test fn refusedKeys() {
