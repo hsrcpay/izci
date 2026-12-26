@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/hsrcpay/izci/compare/v0.6.0...v0.7.0) (2026-12-26)
+
+
+### Features
+
+* alerts with webhook and Slack notifications ([#14](https://github.com/hsrcpay/izci/issues/14)) ([8f08c09](https://github.com/hsrcpay/izci/commit/8f08c09e969dd9ac0d9cd1a55ff8fa2353313493))
+
 ## [0.6.0](https://github.com/hsrcpay/izci/compare/v0.5.0...v0.6.0) (2026-12-26)
 
 
