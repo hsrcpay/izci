@@ -1,0 +1,32 @@
+// One log record as the server keeps it: a time and named values. The names below mean the same in every stream.
+from "std" import String, Vec
+from "github.com/hasirciogluhq/xl-column" import Value
+
+export const TIME = "time"
+export const LEVEL = "level"
+export const MESSAGE = "message"
+export const SERVICE = "service"
+export const TRACE_ID = "trace_id"
+export const SPAN_ID = "span_id"
+export const REQUEST_ID = "request_id"
+
+export struct Field { name: String, value: Value }
+
+export struct Row {
+    time: i64               // nanoseconds since 1970
+    fields: Vec<Field>      // at most one with each name
+}
+
+/// A new row without fields.
+export fn rowAt(time: i64) -> Row { return Row { time: time, fields: Vec<Field>() } }
+
+impl Row {
+    fn put(self: *Row, name: str, value: Value) { self.fields.push(Field { name: String(name), value: value }) }
+
+    fn putText(self: *Row, name: str, text: *String) { self.put(name, Value.Text(text.clone())) }
+
+    fn has(self: *Row, name: str) -> bool {
+        for f in self.fields { if f.name.equals(name) { return true } }
+        return false
+    }
+}

@@ -1,0 +1,131 @@
+// The settings: every one is a flag and an environment variable, and the flag wins. Secrets are variables only, because the arguments of
+// a process can be read by every user of the machine.
+from "std" import String, Vec, Option, Result, assert, format, toI64
+from "std/os/env" import get as environment
+from "github.com/hasirciogluhq/xl-cmd" import Arg, Cmd, Context
+from "github.com/hasirciogluhq/xl-log" import Format, Level, formatOf, levelOf
+from "ingest/intake" import Rules
+from "name" import ENV_PREFIX
+from "store/index" import S3Settings, StoreSettings
+
+const MIN_PASSWORD = 16
+const FLUSH_DISK_MS = 50
+/// A write to S3 costs money and time, so more requests share one.
+const FLUSH_S3_MS = 1000
+
+export class Config {
+    host: String
+    port: u16
+    threads: usize              // 0: one for each CPU
+    maxBody: usize
+    s3: Option<S3Settings>      // `None` keeps the data in `dataDir`
+    dataDir: String
+    store: StoreSettings
+    rules: Rules
+    queryTimeoutMs: i64
+    adminName: String
+    adminPassword: String
+    logLevel: Level
+    logFormat: Format
+}
+
+fn setting(cmd: *Cmd, spec: str, name: str, help: str) -> *Arg { return cmd.option(spec, help).env(format("{}{}", ENV_PREFIX, name).asStr()) }
+
+export fn addSettings(cmd: *Cmd) {
+    setting(cmd, "--listen <address>", "LISTEN", "Address and port to serve on").default("[::]:8000")
+    setting(cmd, "--threads <n>", "THREADS", "Threads that serve requests; 0 for one for each CPU").int().range(0, 1024).default("0")
+    setting(cmd, "--max-body <size>", "MAX_BODY", "Largest request body, before and after it is unpacked").size().default("8m")
+    setting(cmd, "--storage <kind>", "STORAGE", "Where the data is kept").choices("disk|s3").default("disk")
+    setting(cmd, "--data-dir <path>", "DATA_DIR", "Directory of the data with --storage disk").default("./data")
+    setting(cmd, "--s3-endpoint <url>", "S3_ENDPOINT", "Address of the S3 service, such as https://s3.eu-central-1.amazonaws.com")
+    setting(cmd, "--s3-region <name>", "S3_REGION", "Region of the bucket").default("us-east-1")
+    setting(cmd, "--s3-bucket <name>", "S3_BUCKET", "Name of the bucket")
+    setting(cmd, "--s3-prefix <text>", "S3_PREFIX", "Folder in the bucket").default("")
+    setting(cmd, "--s3-path-style", "S3_PATH_STYLE", "Put the name of the bucket into the path, not into the host name")
+    setting(cmd, "--flush-interval <time>", "FLUSH_INTERVAL", "How long a write waits for others to share it with [default: 50ms on disk, 1s on S3]").duration()
+    setting(cmd, "--memory-limit <size>", "MEMORY_LIMIT", "Memory for data on its way to the store; more is refused with 503").size().default("512m")
+    setting(cmd, "--retention-days <n>", "RETENTION_DAYS", "Days that data is kept; 0 for ever").int().range(0, 36500).default("30")
+    setting(cmd, "--query-threads <n>", "QUERY_THREADS", "Queries that compute at the same time").int().range(1, 256).default("2")
+    setting(cmd, "--query-timeout <time>", "QUERY_TIMEOUT", "After this a query answers with what it has found").duration().default("30s")
+    setting(cmd, "--redact-fields <names>", "REDACT_FIELDS", "Fields whose values are not stored, separated by commas")
+        .default("password,secret,authorization,cookie,card_number,cardNumber,pan,cvv,cvc")
+    setting(cmd, "--admin-user <name>", "ADMIN_USER", "Name of the administrator").default("admin")
+    setting(cmd, "--log-level <level>", "LOG_LEVEL", "Least important lines of its own log").choices("debug|info|warn|error").default("info")
+    setting(cmd, "--log-format <format>", "LOG_FORMAT", "Form of its own log").choices("json|text").default("json")
+    cmd.epilog(format("Secrets are read from the environment only:\n  {}ADMIN_PASSWORD   password of the administrator, at least {} characters\n  {}S3_ACCESS_KEY    access key of the bucket\n  {}S3_SECRET_KEY    secret key of the bucket",
+        ENV_PREFIX, MIN_PASSWORD, ENV_PREFIX, ENV_PREFIX).asStr())
+}
+
+fn secret(name: str) -> String { return environment(&format("{}{}", ENV_PREFIX, name)).unwrapOr(String()) }
+
+/// The settings, or what is wrong with them.
+export fn readConfig(ctx: *Context) -> Result<Config, String> {
+    local c = Config()
+    local (host, port) = splitAddress(&ctx.get("listen"))?
+    c.host = host
+    c.port = port
+    c.threads = ctx.int("threads") as usize
+    if ctx.size("max-body") < 1024 || ctx.size("max-body") > 1073741824 { return Result.Err(String("--max-body must be 1k to 1g")) }
+    c.maxBody = ctx.size("max-body") as usize
+    c.dataDir = ctx.get("data-dir")
+    c.s3 = Option.None
+    local onS3 = ctx.get("storage").equals("s3")
+    if onS3 { c.s3 = Option.Some(readS3(ctx)?) }
+
+    if ctx.size("memory-limit") < 1048576 { return Result.Err(String("--memory-limit must be at least 1m")) }
+    local flush = ctx.has("flush-interval") ? ctx.duration("flush-interval") : onS3 ? FLUSH_S3_MS : FLUSH_DISK_MS
+    if flush < 0 || flush > 60000 { return Result.Err(String("--flush-interval must be 0 to 60s")) }
+    c.store = StoreSettings {
+        flushMs: flush, memoryLimit: ctx.size("memory-limit") as usize,
+        retentionDays: ctx.int("retention-days"), readers: ctx.int("query-threads") as usize
+    }
+    c.rules = Rules { secrets: Vec<String>(), retentionDays: ctx.int("retention-days") }
+    for name in ctx.get("redact-fields").split(",") { if name.trim().length() > 0 { c.rules.secrets.push(name.trim()) } }
+    c.queryTimeoutMs = ctx.duration("query-timeout")
+    if c.queryTimeoutMs < 100 || c.queryTimeoutMs > 3600000 { return Result.Err(String("--query-timeout must be 100ms to 1h")) }
+
+    c.adminName = ctx.get("admin-user")
+    if c.adminName.length() == 0 || c.adminName.contains(":") { return Result.Err(String("--admin-user must be a name without `:`")) }
+    c.adminPassword = secret("ADMIN_PASSWORD")
+    if c.adminPassword.length() < MIN_PASSWORD {
+        return Result.Err(format("{}ADMIN_PASSWORD must be set to at least {} characters", ENV_PREFIX, MIN_PASSWORD))
+    }
+    c.logLevel = levelOf(&ctx.get("log-level")).unwrapOr(Level.Info)
+    c.logFormat = formatOf(&ctx.get("log-format")).unwrapOr(Format.Json)
+    return Result.Ok(c)
+}
+
+fn readS3(ctx: *Context) -> Result<S3Settings, String> {
+    local s = S3Settings {
+        endpoint: ctx.get("s3-endpoint"), region: ctx.get("s3-region"), bucket: ctx.get("s3-bucket"), prefix: ctx.get("s3-prefix"),
+        accessKey: secret("S3_ACCESS_KEY"), secretKey: secret("S3_SECRET_KEY"), pathStyle: ctx.flag("s3-path-style")
+    }
+    if s.endpoint.length() == 0 || s.bucket.length() == 0 { return Result.Err(String("--storage s3 needs --s3-endpoint and --s3-bucket")) }
+    if s.accessKey.length() == 0 || s.secretKey.length() == 0 {
+        return Result.Err(format("--storage s3 needs {}S3_ACCESS_KEY and {}S3_SECRET_KEY", ENV_PREFIX, ENV_PREFIX))
+    }
+    if s.prefix.length() > 0 && !s.prefix.endsWith("/") { s.prefix.append("/") }
+    return Result.Ok(s)
+}
+
+/// `0.0.0.0:8000`, `[::]:8000` or `:8000`.
+fn splitAddress(text: *String) -> Result<(String, u16), String> {
+    local bad = format("--listen: `{}` is no address such as 0.0.0.0:8000 or [::]:8000", text)
+    local at = text.findLast(":")
+    if at < 0 { return Result.Err(bad) }
+    local host = text.slice(0, at as usize)
+    local port: i64 = 0
+    if !toI64(&text.slice(at as usize + 1, text.length() - at as usize - 1), &port) || port < 0 || port > 65535 { return Result.Err(bad) }
+    if host.startsWith("[") && host.endsWith("]") { host = host.slice(1, host.length() - 2) }
+    else if host.contains(":") { return Result.Err(bad) }
+    if host.length() == 0 { host = String("::") }
+    return Result.Ok((host, port as u16))
+}
+
+@test fn addresses() {
+    local (host, port) = splitAddress(&String("0.0.0.0:8000")).unwrap()
+    assert!(host.equals("0.0.0.0") && port == 8000)
+    local (all, other) = splitAddress(&String("[::]:80")).unwrap()
+    assert!(all.equals("::") && other == 80 && splitAddress(&String(":1")).isOk())
+    assert!(splitAddress(&String("8000")).isErr() && splitAddress(&String("::1:80")).isErr() && splitAddress(&String("a:70000")).isErr())
+}

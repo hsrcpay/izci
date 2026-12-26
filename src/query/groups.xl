@@ -1,0 +1,335 @@
+// Counts and sums the rows that pass, by interval and by the values of fields.
+from "std" import String, Vec, Option, Result, HashMap, JsonWriter, compare, format
+from "github.com/hasirciogluhq/xl-column" import Block, ColumnType, Value
+from "std/collections/hash" import U64Key
+from "../row/time" import bucketOf, formatTime
+from "../row/writer" import putJson
+from "../store/index" import StoreError
+from "query" import Aggregate, Function, Query
+from "rowgroup" import RowGroup, restValue
+from "sink" import Sink
+
+/// Rows of further groups are left out, and the answer says so.
+const MAX_GROUPS = 10000
+
+struct Total {
+    n: u64
+    sum: f64
+    min: f64
+    max: f64
+}
+
+struct Group {
+    bucket: i64
+    by: Vec<Option<String>>         // the values of the fields; `None` for rows without the field
+    count: u64
+    totals: Vec<Total>              // one for each aggregate
+}
+
+/// The values of a field in a row group as small numbers: `of[row]` is 0 without a value and else 1 + an index into `texts`.
+class Codes {
+    of: Vec<u32>
+    texts: Vec<String>
+    known: HashMap<String, u32>
+
+    fn init(self, rows: usize) {
+        self.of = Vec<u32>()
+        for i in 0..rows { self.of.push(0) }
+        self.texts = Vec<String>()
+        self.known = HashMap<String, u32>()
+    }
+
+    fn code(self, text: str) -> u32 {
+        switch self.known.get(String(text)) { case Option.Some(c) { return *c } case Option.None { } }
+        self.texts.push(String(text))
+        local c = self.texts.length() as u32          // a row group has far fewer rows
+        self.known.put(String(text), c)
+        return c
+    }
+}
+
+/// The numbers of a field in a row group.
+class Numbers {
+    has: Vec<bool>
+    of: Vec<f64>
+
+    fn init(self, rows: usize) {
+        self.has = Vec<bool>()
+        self.of = Vec<f64>()
+        for i in 0..rows {
+            self.has.push(false)
+            self.of.push(0.0)
+        }
+    }
+
+    fn set(self, row: usize, x: f64) {
+        self.has.set(row, true)
+        self.of.set(row, x)
+    }
+}
+
+export class GroupSink {
+    query: *Query
+    groups: Vec<Group>
+    known: HashMap<String, usize>
+    overflow: bool
+
+    fn init(self, query: *Query) {
+        self.query = query
+        self.groups = Vec<Group>()
+        self.known = HashMap<String, usize>()
+        self.overflow = false
+    }
+
+    /// The number of the group of these values, which is made when there is room; `MAX_GROUPS` when there is none.
+    fn groupOf(self, bucket: i64, codes: *Vec<Codes>, row: usize) -> usize {
+        local key = format("{}", bucket)
+        for c in *codes {
+            local code = *c.of.get(row)
+            if code == 0 { key.append("|-") } else {
+                local text = c.texts.get(code as usize - 1)
+                key.append(format("|{}:", text.length()))
+                key.append(text)
+            }
+        }
+        switch self.known.get(key.clone()) { case Option.Some(at) { return *at } case Option.None { } }
+        if self.groups.length() == MAX_GROUPS {
+            self.overflow = true
+            return MAX_GROUPS
+        }
+        local g = Group { bucket: bucket, by: Vec<Option<String>>(), count: 0, totals: Vec<Total>() }
+        for c in *codes {
+            local code = *c.of.get(row)
+            g.by.push(code == 0 ? Option.None : Option.Some(c.texts.get(code as usize - 1).clone()))
+        }
+        for a in self.query.aggregates { g.totals.push(Total { n: 0, sum: 0.0, min: 0.0, max: 0.0 }) }
+        self.groups.push(g)
+        self.known.put(key, self.groups.length() - 1)
+        return self.groups.length() - 1
+    }
+
+    /// Writes the groups as a JSON array; at most `limit` of them without an interval. Whether some were left out.
+    fn write(self, w: *JsonWriter) -> bool {
+        local order = Vec<Place>()
+        for g in self.groups { order.push(Place { group: g }) }
+        order.sortBy(byBucketAndCount)
+        local limit = self.query.interval > 0 ? MAX_GROUPS : self.query.limit
+        w.beginArray()
+        for p, i in order { if i < limit { self.writeGroup(w, p.group) } }
+        w.endArray()
+        return self.overflow || order.length() > limit
+    }
+
+    fn writeGroup(self, w: *JsonWriter, g: *Group) {
+        w.beginObject()
+        if self.query.interval > 0 {
+            w.key("time")
+            w.valueString(formatTime(g.bucket).asStr())
+        }
+        w.key("by")
+        w.beginObject()
+        for name, i in self.query.groupBy {
+            w.key(name.asStr())
+            switch *g.by.get(i) {
+                case Option.Some(text) { w.valueString(text.asStr()) }
+                case Option.None { w.valueNull() }
+            }
+        }
+        w.endObject()
+        w.key("count")
+        w.valueInt(g.count as i64)
+        w.key("values")
+        w.beginArray()
+        for a, i in self.query.aggregates { writeTotal(w, a.function, g.totals.get(i)) }
+        w.endArray()
+        w.endObject()
+    }
+}
+
+struct Place { group: *Group }
+
+fn byBucketAndCount(a: *Place, b: *Place) -> i32 {
+    local (x, y) = (a.group, b.group)
+    if x.bucket != y.bucket { return x.bucket < y.bucket ? -1 : 1 }
+    if x.count != y.count { return x.count > y.count ? -1 : 1 }
+    for v, i in x.by {
+        local (p, q) = (v, y.by.get(i))
+        if p.isNone() || q.isNone() {
+            if p.isNone() != q.isNone() { return p.isNone() ? 1 : -1 }
+            continue
+        }
+        local order = compareSome(p, q)
+        if order != 0 { return order }
+    }
+    return 0
+}
+
+fn compareSome(a: *Option<String>, b: *Option<String>) -> i32 {
+    switch *a {
+        case Option.Some(x) { switch *b { case Option.Some(y) { return compare(x.asStr(), y.asStr()) } case Option.None { return 0 } } }
+        case Option.None { return 0 }
+    }
+}
+
+fn writeTotal(w: *JsonWriter, function: Function, t: *Total) {
+    if function == Function.Count {
+        w.valueInt(t.n as i64)
+        return
+    }
+    if t.n == 0 {
+        w.valueNull()
+        return
+    }
+    local x: f64 = 0.0
+    switch function {
+        case Function.Count { }
+        case Function.Sum { x = t.sum }
+        case Function.Min { x = t.min }
+        case Function.Max { x = t.max }
+        case Function.Average { x = t.sum / t.n as f64 }
+    }
+    putJson(w, &Value.Float(x))
+}
+
+impl Sink for GroupSink {
+    fn wants(self, first: i64, last: i64) -> bool { return true }
+
+    fn take(self, g: *RowGroup, piece: usize, mask: *Vec<bool>) -> Result<bool, StoreError> {
+        local interval = self.query.interval
+        local times: *Block = interval > 0 ? g.times()? : nil
+        local codes = Vec<Codes>()
+        for name in self.query.groupBy { codes.push(codesOf(g, name, mask)?) }
+        local numbers = Vec<Numbers>()
+        for a in self.query.aggregates { numbers.push(numbersOf(g, a)?) }
+
+        // Rows with the same codes in the same bucket are in one group. The rows are in the order of their times, so the numbers of
+        // one bucket are enough.
+        local near = HashMap<U64Key, usize>()
+        local bucket: i64 = 0
+        local (lastId, lastGroup, hasLast) = (0 as u64, 0 as usize, false)
+        for row in 0..g.rows {
+            if !*mask.get(row) { continue }
+            if interval > 0 {
+                local now = bucketOf(times.intAt(row), interval)
+                if now != bucket {
+                    bucket = now
+                    near.clear()
+                    hasLast = false
+                }
+            }
+            local id: u64 = 0
+            for c in codes { id = id * (c.texts.length() as u64 + 1) + *c.of.get(row) as u64 }
+            if !hasLast || id != lastId {
+                switch near.get(U64Key { v: id }) {
+                    case Option.Some(at) { lastGroup = *at }
+                    case Option.None {
+                        lastGroup = self.groupOf(bucket, &codes, row)
+                        near.put(U64Key { v: id }, lastGroup)
+                    }
+                }
+                lastId = id
+                hasLast = true
+            }
+            if lastGroup == MAX_GROUPS { continue }
+            local group = self.groups.get(lastGroup)
+            group.count++
+            for n, i in numbers { if *n.has.get(row) { addNumber(group.totals.get(i), *n.of.get(row)) } }
+        }
+        return Result.Ok(true)
+    }
+}
+
+fn addNumber(t: *Total, x: f64) {
+    if t.n == 0 || x < t.min { t.min = x }
+    if t.n == 0 || x > t.max { t.max = x }
+    t.sum += x
+    t.n++
+}
+
+fn codesOf(g: *RowGroup, name: *String, mask: *Vec<bool>) -> Result<Codes, StoreError> {
+    local out = Codes(g.rows)
+    for column in g.columnsOf(name) {
+        local block = g.block(*column)?
+        if g.segment.kind(*column) == ColumnType.Text {
+            local codes = Vec<u32>()                // of the entries of the block, made when a row needs them
+            for i in 0..block.entryCount() { codes.push(0) }
+            for row in 0..g.rows {
+                if !*mask.get(row) { continue }
+                switch block.entryOf(row) {
+                    case Option.Some(e) {
+                        if *codes.get(e) == 0 { codes.set(e, out.code(block.entry(e))) }
+                        out.of.set(row, *codes.get(e))
+                    }
+                    case Option.None { }
+                }
+            }
+            continue
+        }
+        for row in 0..g.rows {
+            if !*mask.get(row) { continue }
+            switch block.value(row) { case Option.Some(v) { out.of.set(row, out.code(textOf(&v).asStr())) } case Option.None { } }
+        }
+    }
+    switch g.rest() {
+        case Option.Some(column) {
+            local block = g.block(column)?
+            for row in 0..g.rows {
+                if !*mask.get(row) || block.isNull(row) { continue }
+                switch restValue(block.textAt(row), name) { case Option.Some(v) { out.of.set(row, out.code(textOf(&v).asStr())) } case Option.None { } }
+            }
+        }
+        case Option.None { }
+    }
+    return Result.Ok(out)
+}
+
+fn textOf(v: *Value) -> String {
+    switch *v {
+        case Value.Text(t) { return t.clone() }
+        case Value.Int(n) { return format("{}", n) }
+        case Value.Float(x) { return format("{}", x) }
+        case Value.Bool(b) { return String(b ? "true" : "false") }
+    }
+}
+
+/// For `Count` every value counts, for the others the numbers do.
+fn numbersOf(g: *RowGroup, a: *Aggregate) -> Result<Numbers, StoreError> {
+    local out = Numbers(g.rows)
+    if a.field.length() == 0 {
+        for row in 0..g.rows { out.has.set(row, true) }
+        return Result.Ok(out)
+    }
+    local counting = a.function == Function.Count
+    for column in g.columnsOf(&a.field) {
+        local block = g.block(*column)?
+        local kind = g.segment.kind(*column)
+        for row in 0..g.rows {
+            if block.isNull(row) { continue }
+            switch kind {
+                case ColumnType.Int { out.set(row, block.intAt(row) as f64) }
+                case ColumnType.Float { out.set(row, block.floatAt(row)) }
+                case ColumnType.Bool, ColumnType.Text { if counting { out.set(row, 0.0) } }
+            }
+        }
+    }
+    switch g.rest() {
+        case Option.Some(column) {
+            local block = g.block(column)?
+            for row in 0..g.rows {
+                if block.isNull(row) { continue }
+                switch restValue(block.textAt(row), &a.field) {
+                    case Option.Some(v) {
+                        switch v {
+                            case Value.Int(n) { out.set(row, n as f64) }
+                            case Value.Float(x) { out.set(row, x) }
+                            case Value.Bool, Value.Text { if counting { out.set(row, 0.0) } }
+                        }
+                    }
+                    case Option.None { }
+                }
+            }
+        }
+        case Option.None { }
+    }
+    return Result.Ok(out)
+}

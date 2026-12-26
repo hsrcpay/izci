@@ -1,0 +1,92 @@
+// The program: reads the settings, opens the store and serves the API until it is told to stop.
+from "std" import Option, Result
+from "std/thread/thread" import sleepMs
+from "github.com/hasirciogluhq/xl-cmd" import Cmd, Context, Exit
+from "github.com/hasirciogluhq/xl-log" import Logger, Output, error, field, info, warn
+from "github.com/hasirciogluhq/xl-web" import Router, Server
+from "auth/keys" import adminOf
+from "config" import Config, addSettings, readConfig
+from "http/index" import App, addRoutes
+from "name" import NAME, VERSION
+from "store/index" import Disk, Objects, S3, Store, StoreError, describe, openDisk
+
+/// During a deploy the old process may hold the directory for a while.
+const LOCK_TRIES = 30
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local app = Cmd(NAME, "Takes logs in, keeps them on a disk or in S3, and searches them").version(VERSION)
+    addSettings(app)
+    app.run(serve)
+    return app.main(argc, argv)
+}
+
+fn serve(ctx: *Context) -> i32 {
+    local read = readConfig(ctx)
+    if read.isErr() { return ctx.fail(Exit.Usage, "bad_settings", read.unwrapErr()) }
+    local config = read.unwrap()
+    local log = Logger(config.logLevel, config.logFormat, Output.Stdout)
+    switch config.s3 {
+        case Option.Some(s) {
+            info(&log, "using a bucket", field("endpoint", &s.endpoint), field("bucket", &s.bucket), field("prefix", &s.prefix))
+            local bucket = S3(&s)
+            return serveFrom(bucket, &config, &log)
+        }
+        case Option.None { return serveFromDisk(&config, &log) }
+    }
+}
+
+fn serveFromDisk(config: *Config, log: *Logger) -> i32 {
+    for i in 0..LOCK_TRIES {
+        switch openDisk(&config.dataDir) {
+            case Result.Ok(disk) {
+                info(log, "using a directory", field("path", &config.dataDir))
+                return serveFrom(disk, config, log)
+            }
+            case Result.Err(e) {
+                switch e {
+                    case StoreError.Exists {
+                        if i == 0 { warn(log, "another process uses the directory; waiting for it", field("path", &config.dataDir)) }
+                        sleepMs(1000)
+                    }
+                    default {
+                        error(log, "the directory cannot be used", field("path", &config.dataDir), field("error", &describe(&e)))
+                        return 1
+                    }
+                }
+            }
+        }
+    }
+    error(log, "the directory is still in use", field("path", &config.dataDir))
+    return 1
+}
+
+fn serveFrom(objects: Objects, config: *Config, log: *Logger) -> i32 {
+    local store = Store(objects, config.store, log)
+    local started = store.start()
+    if started.isErr() {
+        error(log, "the store cannot be opened", field("error", &describe(&started.unwrapErr())))
+        return 1
+    }
+    local app = App()
+    app.store = &store
+    app.log = log
+    app.rules = &config.rules
+    app.admin = adminOf(&config.adminName, &config.adminPassword)
+    app.queryTimeoutMs = config.queryTimeoutMs
+    local router = Router()
+    addRoutes(&router, &app, config.maxBody)
+    local server = Server(&router)
+    server.host = config.host.asStr()
+    server.port = config.port
+    server.threads = config.threads
+    server.maxBody = config.maxBody
+    server.onListen = quiet
+    info(log, "serving", field("version", VERSION), field("host", &config.host), field("port", config.port as u64))
+    local code = server.run()
+    store.stop()                    // no request is left that waits for it
+    info(log, "stopped")
+    return code
+}
+
+/// The log has a line of its own.
+fn quiet(server: *Server) { }

@@ -1,0 +1,84 @@
+// The rows a query looks at in one step: one row group of one piece. Its blocks are read when they are asked for, each once.
+from "std" import String, Vec, Arc, Option, Result, arcOf
+from "github.com/hasirciogluhq/xl-column" import Block, ColumnType, Segment, Value
+from "../json" import JsonReader
+from "../row/row" import TIME
+from "../row/writer" import REST
+from "../store/index" import PieceReader, StoreError
+from "std/str/num" import toI64, toF64
+
+export class RowGroup {
+    reader: *PieceReader
+    segment: *Segment
+    index: usize
+    rows: usize
+    numbers: Vec<usize>             // the columns that `blocks` belong to
+    blocks: Vec<Arc<Block>>
+
+    fn init(self, reader: *PieceReader, index: usize) {
+        self.reader = reader
+        self.segment = reader.segment()
+        self.index = index
+        self.rows = self.segment.groupRows(index)
+        self.numbers = Vec<usize>()
+        self.blocks = Vec<Arc<Block>>()
+    }
+
+    /// Lent from the group.
+    fn block(self, column: usize) -> Result<*Block, StoreError> {
+        for n, i in self.numbers { if *n == column { return Result.Ok(self.blocks.get(i).get()) } }
+        self.blocks.push(arcOf(self.reader.block(column, self.index)?))
+        self.numbers.push(column)
+        return Result.Ok(self.blocks.last().get())
+    }
+
+    fn times(self) -> Result<*Block, StoreError> {
+        switch self.segment.find(&String(TIME), ColumnType.Int) {
+            case Option.Some(column) { return self.block(column) }
+            case Option.None { return Result.Err(StoreError.Failed(String("a segment has no times"))) }
+        }
+    }
+
+    /// Whether no row here has a value in the column.
+    fn isEmpty(self, column: usize) -> bool { return self.segment.nulls(column, self.index) == self.rows }
+
+    /// The columns that hold values of the field `name` here, one for each type it was sent with.
+    fn columnsOf(self, name: *String) -> Vec<usize> {
+        local out = Vec<usize>()
+        for i in 0..self.segment.columnCount() { if self.segment.name(i).equals(name) && !self.isEmpty(i) { out.push(i) } }
+        return out
+    }
+
+    /// The column of the fields that found no column of their own, when a row here has some.
+    fn rest(self) -> Option<usize> {
+        switch self.segment.find(&String(REST), ColumnType.Text) {
+            case Option.Some(column) { return self.isEmpty(column) ? Option.None : Option.Some(column) }
+            case Option.None { return Option.None }
+        }
+    }
+}
+
+/// The value of a member of the JSON object that a row has in the column `REST`.
+export fn restValue(text: str, name: *String) -> Option<Value> {
+    local r = JsonReader(text)
+    r.beginObject()
+    while r.nextMember() {
+        if !r.name.equals(name) {
+            r.skip()
+            continue
+        }
+        if r.peek() == b'"' {
+            local out = String()
+            r.string(&out)
+            return Option.Some(Value.Text(out))
+        }
+        local word = String(r.raw())
+        if word.equals("true") || word.equals("false") { return Option.Some(Value.Bool(word.equals("true"))) }
+        local whole: i64 = 0
+        local real: f64 = 0.0
+        if toI64(&word, &whole) { return Option.Some(Value.Int(whole)) }
+        if toF64(&word, &real) { return Option.Some(Value.Float(real)) }
+        return Option.None
+    }
+    return Option.None
+}

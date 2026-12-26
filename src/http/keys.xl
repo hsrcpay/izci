@@ -1,0 +1,90 @@
+// The routes that manage API keys, for administrators.
+from "std" import String, Vec, Result, sysClockNanos
+from "github.com/hasirciogluhq/xl-web" import Problem, Request, Response, empty, json, problem
+from "../auth/keys" import Scope, addKey, makeKey, removeKey
+from "../json" import jsonable
+from "../row/time" import formatTime
+from "../store/index" import ApiKey, State
+from "app" import App, storeProblem
+
+@jsonable
+class NewKey {
+    name: String
+    scopes: Vec<String>
+    @optional streams: Vec<String>
+}
+
+/// A key as the API shows it: without the hash.
+@jsonable
+class KeyInfo {
+    id: String
+    name: String
+    scopes: Vec<String>
+    streams: Vec<String>
+    created: String
+}
+
+/// The answer to making a key, the only one with the secret.
+@jsonable
+class MadeKey {
+    key: KeyInfo
+    secret: String
+    token: String               // id and secret as `Authorization: Bearer` wants them
+}
+
+@jsonable
+class KeyList { keys: Vec<KeyInfo> }
+
+fn infoOf(k: *ApiKey) -> KeyInfo {
+    local out = KeyInfo()
+    out.id = k.id.clone()
+    out.name = k.name.clone()
+    out.scopes = k.scopes.clone()
+    out.streams = k.streams.clone()
+    out.created = formatTime(k.created)
+    return out
+}
+
+/// `GET /api/v1/keys`
+export fn getKeys(app: *App, req: *Request) -> Result<Response, Problem> {
+    app.authorize(req, Scope.Admin)?
+    local out = KeyList()
+    local state = app.store.state()
+    for k in state.get().keys { out.keys.push(infoOf(k)) }
+    return Result.Ok(json(&out))
+}
+
+/// `POST /api/v1/keys`
+export fn postKey(app: *App, req: *Request) -> Result<Response, Problem> {
+    app.authorize(req, Scope.Admin)?
+    local body = req.json<NewKey>()?
+    switch makeKey(&body.name, &body.scopes, &body.streams, sysClockNanos()) {
+        case Result.Err(why) { return Result.Err(problem(422, why)) }
+        case Result.Ok(made) {
+            local (key, secret) = made
+            local k = &key
+            switch app.store.change(req.fiber(), |s: *State| addKey(s, k)) {
+                case Result.Err(e) { return Result.Err(storeProblem(&e)) }
+                case Result.Ok(added) { if !added { return Result.Err(problem(409, "there are too many keys")) } }
+            }
+            local out = MadeKey()
+            out.key = infoOf(k)
+            out.token = k.id.clone()
+            out.token.append(".")
+            out.token.append(&secret)
+            out.secret = secret
+            return Result.Ok(json(&out, 201))
+        }
+    }
+}
+
+/// `DELETE /api/v1/keys/:id`
+export fn deleteKey(app: *App, req: *Request) -> Result<Response, Problem> {
+    app.authorize(req, Scope.Admin)?
+    local id = String(req.param("id"))
+    local which = &id
+    switch app.store.change(req.fiber(), |s: *State| removeKey(s, which)) {
+        case Result.Err(e) { return Result.Err(storeProblem(&e)) }
+        case Result.Ok(removed) { return removed ? Result.Ok(empty(204)) : Result.Err(problem(404, "no such key")) }
+    }
+}

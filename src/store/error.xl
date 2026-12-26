@@ -1,0 +1,38 @@
+// What can go wrong in the store.
+from "std" import String, Result, format
+
+export enum StoreError {
+    /// No object with this name.
+    NotFound
+    /// An object with this name is there already.
+    Exists
+    /// The memory for records that are not in segments yet is used up. The sender should try again later.
+    Full
+    /// Anything else, as a text for the log.
+    Failed(String)
+}
+
+export fn describe(e: *StoreError) -> String {
+    switch *e {
+        case StoreError.NotFound { return String("no such object") }
+        case StoreError.Exists { return String("the object exists") }
+        case StoreError.Full { return String("the memory limit is reached") }
+        case StoreError.Failed(why) { return why.clone() }
+    }
+}
+
+/// The error with the name of what it happened to in front.
+export fn within(name: *String, e: *StoreError) -> StoreError {
+    switch *e {
+        case StoreError.Full { return StoreError.Full }
+        case StoreError.NotFound, StoreError.Exists, StoreError.Failed { return StoreError.Failed(format("{}: {}", name, &describe(e))) }
+    }
+}
+
+/// `r` with its error turned into one of the store. (`Result.mapErr` cannot move a value that needs drop.)
+export fn mapped<T, E>(r: Result<T, E>, toStore: fn(*E) -> StoreError) -> Result<T, StoreError> {
+    switch r {
+        case Result.Ok(v) { return Result.Ok(v) }
+        case Result.Err(e) { return Result.Err(toStore(&e)) }
+    }
+}

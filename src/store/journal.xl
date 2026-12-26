@@ -1,0 +1,151 @@
+// A journal entry: the parts that were written together, in one object. A part is a small segment with the rows of one request.
+//
+//     "LOGJ", version (u8), number of parts (u32), then for each part: size and bytes of the stream name (u32), size and bytes of
+//     the segment (u32), and at the end 8 random bytes and the CRC32C of everything before (u32). Numbers are little-endian.
+//
+// The random bytes make two entries of the same rows different, see `create` of xl-s3.
+from "std" import String, Vec, Arc, Option, Result, arcOf, crc32c, format, assert
+from "std/random" import randomU64
+from "github.com/hasirciogluhq/xl-column" import ColumnType, Memory, Segment, Value, openSegment, describe
+from "../row/row" import TIME, rowAt
+from "../row/writer" import RowWriter
+from "error" import StoreError
+
+const MAGIC = "LOGJ\x01"
+const TAIL_BYTES = 12
+
+/// The rows of one request to one stream, as a segment in memory.
+export class Part {
+    stream: String
+    first: i64
+    last: i64
+    bytes: String
+    segment: Segment
+
+    fn init(self, stream: String, bytes: String, segment: Segment, first: i64, last: i64) {
+        self.stream = stream
+        self.bytes = bytes
+        self.segment = segment
+        self.first = first
+        self.last = last
+    }
+
+    /// About the memory it takes.
+    fn size(self) -> usize { return self.bytes.length() + 512 + self.segment.groupCount() * self.segment.columnCount() * 160 }
+}
+
+/// Takes the rows that `w` holds, at least one.
+export fn partOf(stream: *String, w: *RowWriter) -> Result<Part, StoreError> {
+    local (first, last) = (w.first, w.last)
+    return open(stream.clone(), w.finish(), first, last)
+}
+
+fn open(stream: String, bytes: String, first: i64, last: i64) -> Result<Part, StoreError> {
+    local source = Memory(&bytes)
+    switch openSegment(source, bytes.length() as u64) {
+        case Result.Ok(segment) { return Result.Ok(Part(stream, bytes, segment, first, last)) }
+        case Result.Err(e) { return Result.Err(StoreError.Failed(describe(&e))) }
+    }
+}
+
+export fn encodeEntry(parts: *Vec<Arc<Part>>) -> String {
+    local out = String(MAGIC)
+    putU32(&out, parts.length() as u32)
+    for p in *parts {
+        local part = p.get()
+        putU32(&out, part.stream.length() as u32)
+        out.append(&part.stream)
+        putU32(&out, part.bytes.length() as u32)       // a request body has less than 4 GiB
+        out.append(&part.bytes)
+    }
+    local salt = randomU64()
+    putU32(&out, (salt >> 32) as u32)
+    putU32(&out, salt as u32)
+    putU32(&out, crc32c(out.cstr(), out.length()))
+    return out
+}
+
+export fn decodeEntry(data: *String) -> Result<Vec<Arc<Part>>, StoreError> {
+    local n = data.length()
+    if n < MAGIC.len + 4 + TAIL_BYTES || !data.startsWith(MAGIC) { return damaged("no journal entry") }
+    if crc32c(data.cstr(), n - 4) != u32At(data, n - 4) { return damaged("wrong checksum") }
+    local end = n - TAIL_BYTES
+    local at = MAGIC.len + 4
+    local out = Vec<Arc<Part>>()
+    for i in 0..u32At(data, MAGIC.len) {
+        local stream = take(data, &at, end)
+        local bytes = take(data, &at, end)
+        if stream.isNone() || bytes.isNone() { return damaged("sizes do not fit") }
+        local part = open(stream.unwrap(), bytes.unwrap(), 0, 0)?
+        if !readTimes(&part) { return damaged("a part without times") }
+        out.push(arcOf(part))
+    }
+    return Result.Ok(out)
+}
+
+/// Fills in `first` and `last` from the bounds of the time column.
+fn readTimes(part: *Part) -> bool {
+    local column = part.segment.find(&String(TIME), ColumnType.Int)
+    if column.isNone() || part.segment.groupCount() == 0 { return false }
+    local at = column.unwrap()
+    for group in 0..part.segment.groupCount() {
+        switch *part.segment.range(at, group) {
+            case Option.Some(r) {
+                switch r.low { case Value.Int(v) { if group == 0 || v < part.first { part.first = v } } default { return false } }
+                switch r.high { case Value.Int(v) { if group == 0 || v > part.last { part.last = v } } default { return false } }
+            }
+            case Option.None { return false }
+        }
+    }
+    return true
+}
+
+fn damaged(what: str) -> Result<Vec<Arc<Part>>, StoreError> {
+    return Result.Err(StoreError.Failed(format("the journal entry is damaged: {}", what)))
+}
+
+fn putU32(out: *String, v: u32) { for i in 0 as u32..4 { out.push((v >> (i * 8)) as u8) } }
+
+fn u32At(data: *String, at: usize) -> u32 {
+    local v: u32 = 0
+    for i in 0 as usize..4 { v |= data.at(at + i) as u32 << (i * 8) as u32 }
+    return v
+}
+
+/// The text with its size in front at `*at`, which moves behind it.
+fn take(data: *String, at: *usize, end: usize) -> Option<String> {
+    if end - *at < 4 { return Option.None }
+    local n = u32At(data, *at) as usize
+    if end - *at - 4 < n { return Option.None }
+    local text = data.slice(*at + 4, n)
+    *at += 4 + n
+    return Option.Some(text)
+}
+
+#if test
+fn samplePart(stream: str, times: []i64) -> Arc<Part> {
+    local w = RowWriter(1)
+    for t in times { w.add(&rowAt(*t)) }
+    return arcOf(partOf(&String(stream), &w).unwrap())
+}
+
+@test fn anEntryComesBack() {
+    local parts = Vec<Arc<Part>>()
+    local times: [i64; 3] = [5, 6, 9]
+    parts.push(samplePart("a", times[..]))
+    parts.push(samplePart("b", times[..1]))
+    local back = decodeEntry(&encodeEntry(&parts)).unwrap()
+    assert!(back.length() == 2 && back.get(0).get().stream.equals("a") && back.get(1).get().stream.equals("b"))
+    assert!(back.get(0).get().first == 5 && back.get(0).get().last == 9 && back.get(0).get().segment.rows() == 3)
+}
+
+@test fn aDamagedEntryIsRefused() {
+    local parts = Vec<Arc<Part>>()
+    local times: [i64; 1] = [5]
+    parts.push(samplePart("a", times[..]))
+    local good = encodeEntry(&parts)
+    for cut in [0 as usize, 5, 20, good.length() - 1] { assert!(decodeEntry(&good.slice(0, *cut)).isErr()) }
+    good.ptr[30] ^= 1
+    assert!(decodeEntry(&good).isErr())
+}
+#endif

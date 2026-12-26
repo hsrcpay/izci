@@ -1,0 +1,178 @@
+// The rules every record goes through, whatever format it came in: names, levels, redaction, the time it may have. The records of one
+// request are gathered here and become one part.
+from "std" import String, Vec, Option, Result, format, assert
+from "github.com/hasirciogluhq/xl-column" import Value
+from "../row/row" import Row, TIME, LEVEL
+from "../row/time" import DAY, formatTime
+from "../row/writer" import REST, RowWriter
+from "../store/index" import Part, StoreError, partOf
+
+const NAME_BYTES = 256
+/// Reasons that are told to the sender; the rest is only counted.
+const TOLD = 5
+const PART_LEVEL = 1            // zstd-like effort of the deflate in a part: it lives for minutes
+const REDACTED = "[redacted]"
+
+/// What the operator has set. It outlives every request.
+export struct Rules {
+    secrets: Vec<String>        // names of fields whose values are not stored, in lower case
+    retentionDays: i64          // 0 takes a record of any age
+}
+
+export class Intake {
+    rules: *Rules
+    now: i64
+    rows: Vec<Row>
+    rejected: usize
+    reasons: Vec<String>
+
+    fn init(self, rules: *Rules, now: i64) {
+        self.rules = rules
+        self.now = now
+        self.rows = Vec<Row>()
+        self.rejected = 0
+        self.reasons = Vec<String>()
+    }
+
+    /// Takes a record. A time more than a day ahead is a broken clock: the record then gets the time it came in.
+    fn add(self, row: Row) {
+        if row.time > self.now + DAY { row.time = self.now }
+        if self.rules.retentionDays > 0 && row.time < self.now - self.rules.retentionDays * DAY {
+            self.reject(format("older than the retention of {} days: {}", self.rules.retentionDays, &formatTime(row.time)))
+            return
+        }
+        for f in row.fields {
+            if f.name.length() > NAME_BYTES {
+                self.reject(format("a field name has more than {} bytes", NAME_BYTES))
+                return
+            }
+            if f.name.equals(TIME) || f.name.equals(REST) { f.name = format("_{}", &f.name) }
+            if self.isSecret(f.name.asStr()) { f.value = Value.Text(String(REDACTED)) }
+            if f.name.equals(LEVEL) { f.value = Value.Text(levelText(&f.value)) }
+        }
+        self.rows.push(row)
+    }
+
+    fn reject(self, why: String) {
+        self.rejected++
+        if self.reasons.length() < TOLD { self.reasons.push(why) }
+    }
+
+    /// `name` is the path of a field, and the last part of it counts: `user.password` is a password.
+    fn isSecret(self, name: str) -> bool {
+        local start = name.len
+        while start > 0 && name[start - 1] != b'.' { start-- }
+        for s in self.rules.secrets { if s.equalsIgnoreCase(name[start..]) { return true } }
+        return false
+    }
+
+    /// The records in the order of their times, as a part; `None` without any. The intake is empty after it.
+    fn part(self, stream: *String) -> Option<Result<Part, StoreError>> {
+        if self.rows.isEmpty() { return Option.None }
+        local order = Vec<Place>()
+        order.reserve(self.rows.length())
+        local sorted = true
+        for row, i in self.rows {
+            if i > 0 && row.time < order.get(i - 1).time { sorted = false }
+            order.push(Place { time: row.time, at: i })
+        }
+        if !sorted { order.sortBy(earlier) }
+        local w = RowWriter(PART_LEVEL)
+        for p in order { w.add(self.rows.get(p.at)) }
+        self.rows.clear()
+        return Option.Some(partOf(stream, &w))
+    }
+}
+
+struct Place { time: i64, at: usize }
+
+fn earlier(a: *Place, b: *Place) -> i32 {
+    if a.time != b.time { return a.time < b.time ? -1 : 1 }
+    return a.at < b.at ? -1 : a.at > b.at ? 1 : 0
+}
+
+/// Levels are compared as text, so every sender's spelling becomes one of them.
+fn levelText(v: *Value) -> String {
+    switch *v {
+        case Value.Text(t) {
+            local lower = t.toLowerAscii()
+            if lower.equals("warning") { return String("warn") }
+            return lower
+        }
+        case Value.Int(n) { return format("{}", n) }
+        case Value.Float(x) { return format("{}", x) }
+        case Value.Bool(b) { return String(b ? "true" : "false") }
+    }
+}
+
+/// Whether a stream may have this name. It becomes part of object names in the store.
+export fn isStreamName(name: *String) -> bool {
+    if name.length() == 0 || name.length() > 100 || name.at(0) == b'.' { return false }
+    for c in name.asStr() {
+        if !(c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z' || c >= b'0' && c <= b'9' || c == b'.' || c == b'_' || c == b'-') { return false }
+    }
+    return true
+}
+
+@test fn streamNames() {
+    assert!(isStreamName(&String("backend-logs")) && isStreamName(&String("a.B_9")))
+    assert!(!isStreamName(&String()) && !isStreamName(&String("../x")) && !isStreamName(&String("a/b")) && !isStreamName(&String(101, b'a')))
+}
+
+#if test
+from "../row/row" import rowAt, MESSAGE
+
+export fn testRules() -> Rules {
+    local rules = Rules { secrets: Vec<String>(), retentionDays: 30 }
+    rules.secrets.push(String("password"))
+    return rules
+}
+
+fn text(row: *Row, name: str) -> String {
+    for f in row.fields {
+        if f.name.equals(name) {
+            switch f.value {
+                case Value.Text(t) { return t.clone() }
+                default { }
+            }
+        }
+    }
+    return String("-")
+}
+
+@test fn rulesOfFields() {
+    local rules = testRules()
+    local intake = Intake(&rules, 100 * DAY)
+    local row = rowAt(99 * DAY)
+    row.putText("level", &String("WARNING"))
+    row.putText("user.Password", &String("hunter2"))
+    row.putText("passwords", &String("3"))
+    row.putText("time", &String("noon"))
+    intake.add(row)
+    local kept = intake.rows.get(0)
+    assert!(text(kept, "level").equals("warn") && text(kept, "user.Password").equals(REDACTED))
+    assert!(text(kept, "passwords").equals("3") && text(kept, "_time").equals("noon"))
+}
+
+@test fn rulesOfTimes() {
+    local rules = testRules()
+    local intake = Intake(&rules, 100 * DAY)
+    intake.add(rowAt(69 * DAY))
+    intake.add(rowAt(102 * DAY))
+    assert!(intake.rejected == 1 && intake.reasons.length() == 1 && intake.rows.get(0).time == 100 * DAY)
+}
+
+@test fn partIsInOrderOfTime() {
+    local rules = testRules()
+    local intake = Intake(&rules, 100 * DAY)
+    assert!(intake.part(&String("s")).isNone())
+    local times: [i64; 4] = [95, 93, 95, 94]
+    for t, i in times {
+        local row = rowAt(*t * DAY)
+        row.putText(MESSAGE, &format("m{}", i))
+        intake.add(row)
+    }
+    local part = intake.part(&String("s")).unwrap().unwrap()
+    assert!(part.first == 93 * DAY && part.last == 95 * DAY && part.segment.rows() == 4)
+}
+#endif

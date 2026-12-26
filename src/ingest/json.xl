@@ -1,0 +1,164 @@
+// Reads records from plain JSON: an array of objects, or one object. An object inside an object becomes fields with dotted names, an
+// array becomes its JSON text.
+from "std" import String, Vec, Option, Result, format, assert, utf8Valid
+from "std/str/num" import toI64, toF64
+from "github.com/hasirciogluhq/xl-column" import Value
+from "../json" import JsonReader
+from "../row/row" import Field, Row, rowAt
+from "../row/time" import SECOND, parseTime, timeOfNumber
+from "intake" import Intake
+
+/// The fields that may hold the time of a record. The first one here that a record has, and that can be read, is its time.
+const TIMES: [str; 4] = ["timestamp", "time", "@timestamp", "ts"]
+
+/// Gives the records of `body` to `into`, or says why the body is no JSON. An element that is no object is rejected on its own.
+export fn readRecords(body: str, into: *Intake) -> Result<bool, String> {
+    if !utf8Valid(body.ptr, body.len) { return Result.Err(String("the body is not UTF-8")) }
+    local r = JsonReader(body)
+    if r.peek() == b'{' { readRecord(&r, into) } else {
+        r.beginArray()
+        while r.nextElement() {
+            if r.peek() == b'{' { readRecord(&r, into) } else {
+                r.skip()
+                into.reject(String("a record must be an object"))
+            }
+        }
+    }
+    if !r.failed() && r.peek() != 0 { r.fail("unexpected text after the value") }
+    if r.failed() { return Result.Err(format("byte {}: {}", r.pos, &r.message())) }
+    return Result.Ok(true)
+}
+
+fn readRecord(r: *JsonReader, into: *Intake) {
+    local row = rowAt(into.now)
+    if !readObject(r, "", &row) { return }
+    takeTime(&row)
+    into.add(row)
+}
+
+/// Adds the members of the next object to `row`, each with `prefix` in front of its name. False on failure.
+fn readObject(r: *JsonReader, prefix: str, row: *Row) -> bool {
+    if !r.beginObject() { return false }
+    while r.nextMember() {
+        local name = String(prefix)
+        name.append(&r.name)
+        switch r.peek() {
+            case b'{' {
+                name.append(".")
+                if !readObject(r, name.asStr(), row) { return false }
+            }
+            case b'[' { row.fields.push(Field { name: name, value: Value.Text(String(r.raw())) }) }
+            case b'"' {
+                local text = String()
+                r.string(&text)
+                row.fields.push(Field { name: name, value: Value.Text(text) })
+            }
+            case b'n' { if !r.literal("null") { r.skip() } }        // a field without a value is no field
+            case b't' { if r.literal("true") { row.fields.push(Field { name: name, value: Value.Bool(true) }) } else { r.skip() } }
+            case b'f' { if r.literal("false") { row.fields.push(Field { name: name, value: Value.Bool(false) }) } else { r.skip() } }
+            default {
+                local digits = String()
+                if r.number(&digits) { row.fields.push(Field { name: name, value: numberOf(digits) }) }
+            }
+        }
+    }
+    return !r.failed()
+}
+
+/// A number that fits neither type stays as its digits.
+fn numberOf(digits: String) -> Value {
+    local whole: i64 = 0
+    local real: f64 = 0.0
+    if toI64(&digits, &whole) { return Value.Int(whole) }
+    if toF64(&digits, &real) && real - real == 0.0 { return Value.Float(real) }
+    return Value.Text(digits)
+}
+
+/// Moves the time out of the fields.
+fn takeTime(row: *Row) {
+    for name in TIMES {
+        for f, i in row.fields {
+            if !f.name.equals(*name) { continue }
+            switch timeOf(&f.value) {
+                case Option.Some(t) {
+                    row.time = t
+                    row.fields.remove(i)
+                    return
+                }
+                case Option.None { }
+            }
+        }
+    }
+}
+
+fn timeOf(v: *Value) -> Option<i64> {
+    switch *v {
+        case Value.Text(t) { return parseTime(t.asStr()) }
+        case Value.Int(n) { return timeOfNumber(n) }
+        case Value.Float(x) {
+            // Seconds or milliseconds with a fraction. An f64 holds microseconds of today, not nanoseconds.
+            if x <= 0.0 || x > 9000000000000.0 { return Option.None }
+            local unit = x < 100000000000.0 ? 1000000.0 : 1000.0
+            if unit > 1000.0 && x > 9000000000.0 { return Option.None }
+            return Option.Some((x * unit + 0.5) as i64 * 1000)
+        }
+        case Value.Bool { return Option.None }
+    }
+}
+
+#if test
+from "../row/time" import formatTime
+from "../row/writer" import putJson
+from "std" import JsonWriter
+from "intake" import testRules
+
+/// The rows that `text` gives, each as its time and its fields.
+fn read(text: str) -> String {
+    local rules = testRules()
+    local intake = Intake(&rules, parseTime("2026-12-26T00:00:00Z").unwrap())
+    switch readRecords(text, &intake) {
+        case Result.Err(e) { return e }
+        case Result.Ok(_) { }
+    }
+    local out = String()
+    for row in intake.rows {
+        local w = JsonWriter()
+        w.beginObject()
+        for f in row.fields {
+            w.key(f.name.asStr())
+            putJson(&w, &f.value)
+        }
+        w.endObject()
+        out.append(format("{} {}\n", &formatTime(row.time), &w.out))
+    }
+    if intake.rejected > 0 { out.append(format("{} rejected: {}", intake.rejected, intake.reasons.get(0))) }
+    return out
+}
+
+@test fn aRecordOfABackend() {
+    assert!(read("[{\"timestamp\":\"2026-12-25T10:00:00.123Z\",\"level\":\"INFO\",\"message\":\"paid\",\"trace_id\":\"ab\",\"ms\":12,\"rate\":0.5,\"ok\":true}]")
+        .equals("2026-12-25T10:00:00.123Z {\"level\":\"info\",\"message\":\"paid\",\"trace_id\":\"ab\",\"ms\":12,\"rate\":0.5,\"ok\":true}\n"))
+}
+
+@test fn nestedValues() {
+    assert!(read("{\"a\":{\"b\":{\"c\":1},\"d\":null},\"e\":[1, {\"x\":2}],\"f\":\"\\u00e7\\n\"}")
+        .equals("2026-12-26T00:00:00.000Z {\"a.b.c\":1,\"e\":\"[1, {\\\"x\\\":2}]\",\"f\":\"\xc3\xa7\\n\"}\n"))
+}
+
+@test fn times() {
+    assert!(read("{\"ts\":1798156595.25}").startsWith("2026-12-24T23:56:35.250Z {}"))
+    assert!(read("{\"ts\":1798156595250}").startsWith("2026-12-24T23:56:35.250Z {}"))
+    assert!(read("{\"timestamp\":\"soon\",\"ts\":1798156595}").startsWith("2026-12-24T23:56:35.000Z {\"timestamp\":\"soon\"}"))
+}
+
+@test fn whatIsNoRecordIsRejectedAlone() {
+    assert!(read("[1,{\"a\":1},\"x\"]").equals("2026-12-26T00:00:00.000Z {\"a\":1}\n2 rejected: a record must be an object"))
+    assert!(read("[]").length() == 0)
+}
+
+@test fn brokenBodies() {
+    local texts: [str; 9] = ["", "[", "[{}", "[{\"a\"}]", "{\"a\":tru}", "{\"a\":nul}", "[{}] x", "\"text\"", "{\"a\":01}"]
+    for t in texts { assert!(read(*t).startsWith("byte ")) }
+    assert!(read("{\"a\":\"\xff\"}").equals("the body is not UTF-8"))
+}
+#endif

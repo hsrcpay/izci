@@ -1,0 +1,174 @@
+// API keys: who may do what. A key has an id and a secret; the store keeps the SHA-256 of the secret. The secret is random, not a
+// password somebody chose, so one round of a fast hash is enough.
+from "std" import String, Vec, Option, Result, format, hexEncode, sha256, constantTimeEq, assert
+from "std/random" import randomBytes
+from "../ingest/intake" import isStreamName
+from "../store/index" import ApiKey, State
+
+const SECRET_BYTES = 32
+const ID_BYTES = 8
+const MAX_KEYS = 1000
+
+export enum Scope { Ingest, Query, Admin }
+
+export fn scopeName(s: Scope) -> str {
+    switch s {
+        case Scope.Ingest { return "ingest" }
+        case Scope.Query { return "query" }
+        case Scope.Admin { return "admin" }
+    }
+}
+
+/// The administrator of the configuration. It works also when no key exists yet.
+export struct Admin { name: String, secretHash: String }
+
+export fn adminOf(name: *String, secret: *String) -> Admin { return Admin { name: name.clone(), secretHash: hashOf(secret) } }
+
+/// What whoever sent a request may do.
+export struct Grant {
+    scopes: Vec<String>
+    streams: Vec<String>        // none stands for all
+}
+
+impl Grant {
+    /// `admin` includes everything.
+    fn allows(self: *Grant, scope: Scope) -> bool {
+        for s in self.scopes { if s.equals(scopeName(scope)) || s.equals("admin") { return true } }
+        return false
+    }
+
+    fn mayUse(self: *Grant, stream: *String) -> bool {
+        if self.streams.isEmpty() { return true }
+        for s in self.streams { if s.equals(stream) { return true } }
+        return false
+    }
+}
+
+/// The grant of an id and a secret; `None` when they do not belong together.
+export fn grantOf(admin: *Admin, keys: *Vec<ApiKey>, id: *String, secret: *String) -> Option<Grant> {
+    local hash = hashOf(secret)
+    if id.equals(&admin.name) && sameHash(&hash, &admin.secretHash) {
+        local all = Grant { scopes: Vec<String>(), streams: Vec<String>() }
+        all.scopes.push(String("admin"))
+        return Option.Some(all)
+    }
+    for k in *keys {
+        if k.id.equals(id) && sameHash(&hash, &k.hash) { return Option.Some(Grant { scopes: k.scopes.clone(), streams: k.streams.clone() }) }
+    }
+    return Option.None
+}
+
+/// Splits `<id>.<secret>`, the form of a key as one text.
+export fn splitToken(token: *String) -> Option<(String, String)> {
+    local at = token.find(".")
+    if at < 0 { return Option.None }
+    local n = at as usize
+    return Option.Some((token.slice(0, n), token.slice(n + 1, token.length() - n - 1)))
+}
+
+/// A new key and its secret, which nobody can find out later.
+export fn makeKey(name: *String, scopes: *Vec<String>, streams: *Vec<String>, now: i64) -> Result<(ApiKey, String), String> {
+    if name.length() == 0 || name.length() > 100 { return Result.Err(String("name: must have 1 to 100 bytes")) }
+    if scopes.isEmpty() { return Result.Err(String("scopes: must have at least one of ingest, query and admin")) }
+    for s in *scopes {
+        if !s.equals("ingest") && !s.equals("query") && !s.equals("admin") { return Result.Err(String("scopes: must be ingest, query or admin")) }
+        if s.equals("admin") && !streams.isEmpty() { return Result.Err(String("streams: an admin key cannot be limited to streams")) }
+    }
+    for s in *streams { if !isStreamName(s) { return Result.Err(format("streams: `{}` is no name of a stream", s)) } }
+    local secret = randomHex(SECRET_BYTES)
+    local key = ApiKey()
+    key.id = randomHex(ID_BYTES)
+    key.name = name.clone()
+    key.hash = hashOf(&secret)
+    key.scopes = scopes.clone()
+    key.streams = streams.clone()
+    key.created = now
+    return Result.Ok((key, secret))
+}
+
+/// Adds a copy of `key`; false when there are too many.
+export fn addKey(state: *State, key: *ApiKey) -> bool {
+    if state.keys.length() >= MAX_KEYS { return false }
+    local copy = ApiKey()
+    copy.id = key.id.clone()
+    copy.name = key.name.clone()
+    copy.hash = key.hash.clone()
+    copy.scopes = key.scopes.clone()
+    copy.streams = key.streams.clone()
+    copy.created = key.created
+    state.keys.push(copy)
+    return true
+}
+
+/// Whether there was one.
+export fn removeKey(state: *State, id: *String) -> bool {
+    for k, i in state.keys {
+        if k.id.equals(id) {
+            state.keys.remove(i)
+            return true
+        }
+    }
+    return false
+}
+
+fn hashOf(secret: *String) -> String {
+    local digest: [u8; 32] = [0; 32]
+    sha256(secret.cstr(), secret.length(), &digest[0])
+    return hexText(&digest[0], 32)
+}
+
+fn sameHash(a: *String, b: *String) -> bool { return a.length() == b.length() && constantTimeEq(a.cstr(), b.cstr(), a.length()) }
+
+fn randomHex(n: usize) -> String {
+    local bytes = String(n, b'\0')
+    randomBytes(bytes.cstr(), n)
+    return hexText(bytes.cstr(), n)
+}
+
+fn hexText(data: *u8, n: usize) -> String {
+    local out = String(n * 2, b'0')
+    hexEncode(data, n, out.cstr())
+    return out
+}
+
+#if test
+from "../store/index" import emptyState
+
+fn texts(a: str) -> Vec<String> {
+    local out = Vec<String>()
+    if a.len > 0 { out = String(a).split(",") }
+    return out
+}
+
+@test fn aKeyOpensWhatItIsFor() {
+    local admin = adminOf(&String("admin"), &String("a long password"))
+    local state = emptyState()
+    local (key, secret) = makeKey(&String("backend"), &texts("ingest"), &texts("logs"), 1).unwrap()
+    assert!(addKey(&state, &key) && !key.hash.equals(&secret) && secret.length() == 64)
+    local grant = grantOf(&admin, &state.keys, &key.id, &secret).unwrap()
+    assert!(grant.allows(Scope.Ingest) && !grant.allows(Scope.Query) && !grant.allows(Scope.Admin))
+    assert!(grant.mayUse(&String("logs")) && !grant.mayUse(&String("other")))
+    assert!(grantOf(&admin, &state.keys, &key.id, &String("wrong")).isNone())
+    assert!(grantOf(&admin, &state.keys, &String("admin"), &secret).isNone() && grantOf(&admin, &state.keys, &String(), &String()).isNone())
+    assert!(removeKey(&state, &key.id) && !removeKey(&state, &key.id))
+    assert!(grantOf(&admin, &state.keys, &key.id, &secret).isNone())
+}
+
+@test fn theAdministratorMayDoEverything() {
+    local admin = adminOf(&String("admin"), &String("a long password"))
+    local none = Vec<ApiKey>()
+    local grant = grantOf(&admin, &none, &String("admin"), &String("a long password")).unwrap()
+    assert!(grant.allows(Scope.Ingest) && grant.allows(Scope.Query) && grant.allows(Scope.Admin) && grant.mayUse(&String("x")))
+}
+
+@test fn refusedKeys() {
+    assert!(makeKey(&String(), &texts("query"), &texts(""), 1).isErr() && makeKey(&String("a"), &texts(""), &texts(""), 1).isErr())
+    assert!(makeKey(&String("a"), &texts("root"), &texts(""), 1).isErr() && makeKey(&String("a"), &texts("query"), &texts("a/b"), 1).isErr())
+    assert!(makeKey(&String("a"), &texts("admin"), &texts("logs"), 1).isErr())
+}
+
+@test fn tokens() {
+    local (id, secret) = splitToken(&String("ab.cd.e")).unwrap()
+    assert!(id.equals("ab") && secret.equals("cd.e") && splitToken(&String("abc")).isNone())
+}
+#endif

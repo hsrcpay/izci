@@ -1,0 +1,78 @@
+// Objects as files of one directory, which belongs to one process at a time.
+from "std" import String, Vec, Result, format
+from "std/io/files" import listDir, makeDirAll, removeFile, exists
+from "github.com/hasirciogluhq/xl-disk" import DiskError, File, createFile, describe, isTemp, openRead, openWrite, readFile, removeTemps, replaceFile
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "error" import StoreError, mapped
+from "objects" import Objects
+
+const FOLDERS: [str; 4] = ["catalog", "damaged", "journal", "segments"]
+
+export class Disk {
+    root: String
+    guard: File             // its lock says that the directory is in use
+
+    fn init(self, root: String, guard: File) {
+        self.root = root
+        self.guard = guard
+    }
+
+    fn path(self, name: *String) -> String { return format("{}/{}", &self.root, name) }
+}
+
+/// Opens the directory `root`, which is made when it is missing. `Exists` when another process uses it.
+export fn openDisk(root: *String) -> Result<Disk, StoreError> {
+    for folder in FOLDERS {
+        local dir = format("{}/{}", root, *folder)
+        if !makeDirAll(&dir) { return Result.Err(StoreError.Failed(format("cannot make the directory {}", &dir))) }
+    }
+    local lockPath = format("{}/lock", root)
+    local guard = mapped(openWrite(&lockPath), errorOf)?
+    mapped(guard.lock(), errorOf)?
+    for folder in FOLDERS { removeTemps(&format("{}/{}", root, *folder)) }
+    return Result.Ok(Disk(root.clone(), guard))
+}
+
+fn errorOf(e: *DiskError) -> StoreError {
+    switch *e {
+        case DiskError.NotFound { return StoreError.NotFound }
+        case DiskError.Exists, DiskError.Locked { return StoreError.Exists }
+        case DiskError.Denied, DiskError.NoSpace, DiskError.Broken, DiskError.ShortRead, DiskError.System { return StoreError.Failed(describe(e)) }
+    }
+}
+
+impl Objects for Disk {
+    fn put(self, ctx: *FiberContext, name: *String, data: *String) -> Result<bool, StoreError> {
+        return mapped(replaceFile(&self.path(name), data), errorOf)
+    }
+
+    fn create(self, ctx: *FiberContext, name: *String, data: *String) -> Result<bool, StoreError> {
+        return mapped(createFile(&self.path(name), data), errorOf)
+    }
+
+    fn get(self, ctx: *FiberContext, name: *String) -> Result<String, StoreError> { return mapped(readFile(&self.path(name)), errorOf) }
+
+    fn getRange(self, ctx: *FiberContext, name: *String, offset: u64, n: usize) -> Result<String, StoreError> {
+        local file = mapped(openRead(&self.path(name)), errorOf)?
+        local out = String()
+        mapped(file.readExactAt(offset, n, &out), errorOf)?
+        return Result.Ok(out)
+    }
+
+    fn list(self, ctx: *FiberContext, folder: str, after: *String) -> Result<Vec<String>, StoreError> {
+        local out = Vec<String>()
+        for name in listDir(&format("{}/{}", &self.root, folder)) {
+            if !isTemp(name) && name.compare(after.asStr()) > 0 { out.push(name.clone()) }
+        }
+        out.sort()
+        return Result.Ok(out)
+    }
+
+    fn delete(self, ctx: *FiberContext, name: *String) -> Result<bool, StoreError> {
+        local path = self.path(name)
+        if removeFile(&path) || !exists(&path) { return Result.Ok(true) }
+        return Result.Err(StoreError.Failed(format("cannot remove {}", &path)))
+    }
+
+    fn isShared(self) -> bool { return false }
+}

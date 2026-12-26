@@ -1,0 +1,112 @@
+// Times as nanoseconds since 1970 in UTC, and their texts (RFC 3339).
+from "std" import String, Option, format, assert
+from "std/time" import DateTime, parseRfc3339, formatRfc3339, unixSeconds, fromUnixSeconds
+
+export const SECOND: i64 = 1000000000
+export const DAY: i64 = 86400000000000
+const LAST_YEAR = 2261          // the last whole year an i64 of nanoseconds holds
+
+/// Reads `2026-12-26T03:43:15.123Z`, or the same with an offset such as `+03:00`. `None` for anything else and for years outside 1970
+/// to 2261.
+export fn parseTime(text: str) -> Option<i64> {
+    if text.len < 20 { return Option.None }
+    local head = String(text[..19])
+    head.append("Z")
+    local parsed = parseRfc3339(head.cstr(), head.length())
+    if !parsed.ok || parsed.value.year < 1970 || parsed.value.year > LAST_YEAR { return Option.None }
+    local at: usize = 19
+    local nanos: i64 = 0
+    if text[at] == b'.' {
+        at++
+        local start = at
+        local unit = SECOND
+        while at < text.len && isDigit(text[at]) {
+            unit /= 10
+            nanos += (text[at] - b'0') as i64 * unit        // from the tenth digit on `unit` is 0
+            at++
+        }
+        if at == start { return Option.None }
+    }
+    local offset = zoneSeconds(text[at..])
+    if offset.isNone() { return Option.None }
+    local seconds = unixSeconds(parsed.value) - offset.unwrap()
+    if seconds < 0 { return Option.None }
+    return Option.Some(seconds * SECOND + nanos)
+}
+
+fn isDigit(c: u8) -> bool { return c >= b'0' && c <= b'9' }
+
+/// The seconds of `Z`, `+03:00` or `-0530`.
+fn zoneSeconds(text: str) -> Option<i64> {
+    if text == "Z" || text == "z" { return Option.Some(0) }
+    if text.len != 5 && text.len != 6 || text[0] != b'+' && text[0] != b'-' { return Option.None }
+    if text.len == 6 && text[3] != b':' { return Option.None }
+    local m = text.len - 2
+    if !isDigit(text[1]) || !isDigit(text[2]) || !isDigit(text[m]) || !isDigit(text[m + 1]) { return Option.None }
+    local hours = (text[1] - b'0') as i64 * 10 + (text[2] - b'0') as i64
+    local minutes = (text[m] - b'0') as i64 * 10 + (text[m + 1] - b'0') as i64
+    if hours > 23 || minutes > 59 { return Option.None }
+    local seconds = hours * 3600 + minutes * 60
+    return Option.Some(text[0] == b'-' ? -seconds : seconds)
+}
+
+/// `2026-12-26T03:43:15.123456Z`: as many digits as the time needs, in groups of three.
+export fn formatTime(nanos: i64) -> String {
+    local seconds = nanos / SECOND
+    local rest = nanos % SECOND
+    if rest < 0 {
+        rest += SECOND
+        seconds -= 1
+    }
+    local buffer: [u8; 24] = [0; 24]
+    local n = formatRfc3339(fromUnixSeconds(seconds), &buffer[0])
+    local out = String(buffer[..n > 0 ? n - 1 : 0])
+    if rest % 1000000 == 0 { out.append(format(".{:03}", rest / 1000000)) }
+    else if rest % 1000 == 0 { out.append(format(".{:06}", rest / 1000)) }
+    else { out.append(format(".{:09}", rest)) }
+    out.append("Z")
+    return out
+}
+
+@test fn timesComeBack() {
+    local texts: [str; 3] = ["2026-12-26T03:43:15.123Z", "2026-12-26T03:43:15.123456Z", "1970-01-01T00:00:00.000000001Z"]
+    for t in texts { assert!(formatTime(parseTime(*t).unwrap()).equals(*t)) }
+    assert!(parseTime("2026-12-26T03:43:15Z").unwrap() == 1798256595 * SECOND)
+}
+
+@test fn offsetsAreTakenOff() {
+    local utc = parseTime("2026-12-26T03:43:15.5Z").unwrap()
+    assert!(parseTime("2026-12-26T06:43:15.5+03:00").unwrap() == utc)
+    assert!(parseTime("2026-12-25T22:13:15.5-0530").unwrap() == utc)
+}
+
+@test fn nonsenseIsNoTime() {
+    local texts: [str; 8] = ["", "2026-12-26", "2026-13-26T03:43:15Z", "2026-12-26T03:43:15", "2026-12-26T03:43:15.Z", "1969-12-31T23:59:59Z",
+        "2026-12-26T03:43:15+3:00", "9999-01-01T00:00:00Z"]
+    for t in texts { assert!(parseTime(*t).isNone()) }
+}
+
+/// A number as a time. Its size tells the unit: seconds, milliseconds, microseconds or nanoseconds since 1970.
+export fn timeOfNumber(n: i64) -> Option<i64> {
+    if n <= 0 { return Option.None }
+    if n < 100000000000 { return n <= 9000000000 ? Option.Some(n * SECOND) : Option.None }
+    if n < 100000000000000 { return n <= 9000000000000 ? Option.Some(n * 1000000) : Option.None }
+    if n < 100000000000000000 { return n <= 9000000000000000 ? Option.Some(n * 1000) : Option.None }
+    return Option.Some(n)
+}
+
+@test fn theSizeOfANumberTellsItsUnit() {
+    local want = 1798256595 * SECOND
+    assert!(timeOfNumber(1798256595).unwrap() == want && timeOfNumber(1798256595000).unwrap() == want)
+    assert!(timeOfNumber(1798256595000000).unwrap() == want && timeOfNumber(want).unwrap() == want)
+    assert!(timeOfNumber(0).isNone() && timeOfNumber(-5).isNone() && timeOfNumber(99000000000).isNone())
+}
+
+/// The start of the day of a time.
+export fn dayOf(nanos: i64) -> i64 { return bucketOf(nanos, DAY) }
+
+/// The start of the interval of `width` that holds the time.
+export fn bucketOf(nanos: i64, width: i64) -> i64 {
+    local rest = nanos % width
+    return nanos - (rest < 0 ? rest + width : rest)
+}

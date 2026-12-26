@@ -1,0 +1,298 @@
+// The store: rows go in with `append` and are durable when it returns; `read` runs a function over what is there. A facade over the
+// journal, the catalog and the segments, with the threads they work on.
+//
+//     fibers of the web server --append--> journal writer (thread 0) --> Objects
+//                              --read----> readers (threads 2 and up) --> Objects
+//                                          upkeep (thread 1) ----------> Objects
+from "std" import String, Vec, Arc, Option, Result, arcOf, format, sysClockNanos
+from "github.com/hasirciogluhq/xl-column" import Segment
+from "github.com/hasirciogluhq/xl-fiber/group" import TaskGroup
+from "github.com/hasirciogluhq/xl-fiber/multi" import Runtime
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext, Signal
+from "github.com/hasirciogluhq/xl-log" import Logger, field, info
+from "catalog" import Catalog
+from "error" import StoreError, describe
+from "facts" import Facts, News, StreamInfo
+from "journal" import Part, partOf
+from "objects" import Objects
+from "piece" import Piece, PieceReader, openPiece
+from "state" import ApiKey, State, randomName
+from "upkeep" import Upkeep
+from "writer" import JournalWriter, Waiting
+
+export { StoreError, describe } from "error"
+export { News, StreamInfo } from "facts"
+export { Part, partOf } from "journal"
+export { Objects } from "objects"
+export { Piece, PieceReader, pieceOfPart } from "piece"
+export { ApiKey, State, emptyState, randomName } from "state"
+export { Disk, openDisk } from "disk"
+export { S3, S3Settings } from "s3"
+
+const WRITER = 0
+const UPKEEP = 1
+const READERS = 2
+const TICK_MS = 5000
+/// Reads that wait for a thread, for each reader thread.
+const WAITING_READS = 16
+const PROBES = 8
+
+export struct StoreSettings {
+    flushMs: i64
+    memoryLimit: usize      // of the rows that are not in segments yet
+    retentionDays: i64      // 0 keeps everything
+    readers: usize          // reads that run at the same time
+}
+
+/// Every method may be called from every thread; `ctx` is the context the calling fiber runs on. The object must not move
+/// after `start`.
+@allow(W0779)      // see `catalog`
+export class Store {
+    objects: Objects
+    settings: StoreSettings
+    log: *Logger
+    facts: Facts
+    // `start` builds these three: they point into this object, which may move until then.
+    catalog: Catalog
+    writer: JournalWriter
+    upkeep: Upkeep
+    threads: Runtime
+    reads: usize                // running or waiting
+
+    fn init(self, objects: Objects, settings: StoreSettings, log: *Logger) {
+        self.objects = objects
+        self.settings = settings
+        self.log = log
+        self.facts = Facts()
+        self.threads = Runtime(READERS + settings.readers)
+        self.reads = 0
+    }
+
+    /// Reads what is stored and starts the work in the background. Not to be called from a fiber.
+    fn start(self) -> Result<bool, StoreError> {
+        // Here and not in `init`, because an object may still move after that and these point into it.
+        self.catalog = Catalog(self.objects, &self.facts, sysClockNanos)
+        self.writer = JournalWriter(self.objects, &self.facts, &self.catalog, self.log, self.settings.flushMs, sysClockNanos)
+        self.upkeep = Upkeep(self.objects, &self.facts, &self.catalog, self.log, self.settings.retentionDays, sysClockNanos)
+        local me = self
+        local result: Result<bool, StoreError> = Result.Ok(true)
+        local out = &result
+        self.threads.blockOn(|ctx: *FiberContext| { *out = me.load(ctx) })
+        if result.isErr() { return result }
+        self.threads.spawnOn(WRITER, move |ctx: *FiberContext| { me.writer.run(ctx) })
+        self.threads.spawnOn(UPKEEP, move |ctx: *FiberContext| {
+            while !ctx.cancelled() {
+                me.upkeep.tick(ctx)
+                ctx.sleepFor(TICK_MS)
+            }
+        })
+        return result
+    }
+
+    fn load(self, ctx: *FiberContext) -> Result<bool, StoreError> {
+        if self.objects.isShared() { self.probe(ctx)? }
+        self.writer.catchUp(ctx)?
+        local state = self.facts.state()
+        info(self.log, "store loaded", field("version", state.get().version), field("segments", state.get().segments.length()),
+            field("parts", self.facts.recents().length()))
+        return Result.Ok(true)
+    }
+
+    /// Checks that of several writers of one new object exactly one succeeds. Everything here depends on it, and not every S3 service
+    /// keeps to it.
+    fn probe(self, ctx: *FiberContext) -> Result<bool, StoreError> {
+        local name = format("probe/{}", &randomName())
+        local (me, at) = (self, &name)
+        local wins = 0
+        local failure = String()
+        local (won, failed) = (&wins, &failure)
+        local group = TaskGroup(ctx)
+        for i in 0..PROBES {
+            group.spawn(move || {
+                switch me.objects.create(ctx, at, &randomName()) {
+                    case Result.Ok(done) { *won += 1 }
+                    case Result.Err(e) {
+                        switch e {
+                            case StoreError.Exists { }
+                            default { *failed = describe(&e) }
+                        }
+                    }
+                }
+            })
+        }
+        group.wait()
+        self.objects.delete(ctx, &name)?
+        if failure.length() > 0 { return Result.Err(StoreError.Failed(failure)) }
+        if wins == 1 { return Result.Ok(true) }
+        return Result.Err(StoreError.Failed(format("the storage is not safe to use: {} of {} writers created the same object (If-None-Match)", wins, PROBES)))
+    }
+
+    /// Ends the work in the background. Call it once no fiber is inside another method: nobody would wake it.
+    fn stop(self) { self.threads.shutdown() }
+
+    /// Stores a part. When it returns `Ok`, the rows survive a crash and queries see them.
+    fn append(self, ctx: *FiberContext, part: Part) -> Result<bool, StoreError> {
+        local bytes = part.size()
+        if !self.facts.admit(bytes, self.settings.memoryLimit) { return Result.Err(StoreError.Full) }
+        local me = Waiting(arcOf(part))
+        me.finished.prepare(ctx.running())
+        if !self.writer.incoming.trySend(&me) {
+            self.facts.release(bytes)
+            return Result.Err(StoreError.Failed(String("the store is stopping")))
+        }
+        ctx.shield(|| { ctx.waitSignal(&me.finished) })         // the writer holds `me` until then
+        self.facts.release(bytes)
+        switch me.failure {
+            case Option.Some(e) { return Result.Err(StoreError.Failed(describe(&e))) }
+            case Option.None { return Result.Ok(true) }
+        }
+    }
+
+    /// Counts memory that a request needs before it has a part, such as for its body; false when there is not enough. `unreserve` with
+    /// the same number gives it back.
+    fn reserve(self, bytes: usize) -> bool { return self.facts.admit(bytes, self.settings.memoryLimit) }
+
+    fn unreserve(self, bytes: usize) { self.facts.release(bytes) }
+
+    /// False while the journal cannot be written.
+    fn isHealthy(self) -> bool { return !self.writer.isFailing() }
+
+    fn pieces(self, stream: *String, first: i64, last: i64) -> Vec<Piece> { return self.facts.pieces(stream, first, last) }
+
+    fn streams(self) -> Vec<StreamInfo> { return self.facts.streams() }
+
+    /// The parts of a stream behind journal entry `entry`, for whoever follows it. `newest` gives the entry to start with.
+    fn since(self, stream: *String, entry: u64) -> News { return self.facts.since(stream, entry) }
+
+    fn newest(self) -> u64 { return self.facts.newest() }
+
+    /// The catalog as it is now, for its keys.
+    fn state(self) -> Arc<State> { return self.facts.state() }
+
+    /// Opens a piece, inside `read`.
+    fn open(self, ctx: *FiberContext, piece: *Piece) -> Result<PieceReader, StoreError> {
+        local known: Option<Arc<Segment>> = piece.name.length() > 0 ? self.facts.footer(&piece.name) : Option.None
+        local isNew = known.isNone() && piece.name.length() > 0
+        local reader = openPiece(ctx, self.objects, piece, known, false)?
+        if isNew {
+            switch reader.footer {
+                case Option.Some(f) { self.facts.keepFooter(&piece.name, f.clone()) }
+                case Option.None { }
+            }
+        }
+        return Result.Ok(reader)
+    }
+}
+
+impl Store {
+    /// Runs `f(ctx)` on a reader thread, where it may compute for long, and waits for it. False when too many reads wait already.
+    fn read<F: fn(*FiberContext)>(self: *Store, ctx: *FiberContext, f: F) -> bool {
+        local limit = self.settings.readers * (WAITING_READS + 1)
+        local mine = __builtin_atomicAdd(&self.reads, 1, MemoryOrder.relaxed)
+        local ok = mine < limit
+        if ok { self.runOn(READERS + mine % self.settings.readers, ctx, f) }
+        __builtin_atomicAdd(&self.reads, ~(0 as usize), MemoryOrder.relaxed)
+        return ok
+    }
+
+    /// Changes the catalog; see `Catalog.commit`.
+    fn change<F: fn(*State) -> bool>(self: *Store, ctx: *FiberContext, edit: F) -> Result<bool, StoreError> {
+        local result: Result<bool, StoreError> = Result.Ok(false)
+        local (out, me, by) = (&result, self, &edit)
+        self.runOn(UPKEEP, ctx, |on: *FiberContext| { *out = me.catalog.commit(on, *by) })
+        return result
+    }
+
+    /// Runs `f` on thread `i` and suspends the calling fiber until it is over.
+    fn runOn<F: fn(*FiberContext)>(self: *Store, i: usize, ctx: *FiberContext, f: F) {
+        local finished = Signal { }
+        finished.prepare(ctx.running())
+        local (end, body) = (&finished, &f)
+        self.threads.spawnOn(i, move |on: *FiberContext| {
+            (*body)(on)
+            end.fire()
+        })
+        ctx.shield(|| { ctx.waitSignal(end) })
+    }
+}
+
+#if test
+from "std" import assert
+from "github.com/hasirciogluhq/xl-log" import Format, Level, Output
+from "../row/row" import rowAt
+from "../row/writer" import RowWriter
+from "fake" import Fake
+
+fn quick(memoryLimit: usize) -> StoreSettings {
+    return StoreSettings { flushMs: 1, memoryLimit: memoryLimit, retentionDays: 0, readers: 2 }
+}
+
+fn onePart(stream: str, time: i64, message: str) -> Part {
+    local w = RowWriter(1)
+    local r = rowAt(time)
+    r.putText("message", &String(message))
+    w.add(&r)
+    return partOf(&String(stream), &w).unwrap()
+}
+
+/// Runs `f` on a fiber of its own thread, as a connection of the server would.
+fn onFiber<F: fn(*FiberContext)>(f: F) {
+    local rt = Runtime(1)
+    rt.blockOn(f)
+    rt.shutdown()
+}
+
+@test fn storesWhatManyFibersAppendAndReadsItBack() {
+    local fake = Fake()
+    local objects: Objects = fake
+    local log = Logger(Level.Error, Format.Json, Output.Stdout)
+    local store = Store(objects, quick(100000000), &log)
+    assert!(store.start().isOk())
+    local s = &store
+    local stored = 0
+    local out = &stored
+    onFiber(|ctx: *FiberContext| {
+        local group = TaskGroup(ctx)
+        for i in 0..50 { group.spawn(move || { if s.append(ctx, onePart("web", 1000 + i as i64, "hello")).isOk() { *out += 1 } }) }
+        group.wait()
+    })
+    assert!(stored == 50)
+    local rows: usize = 0
+    local count = &rows
+    local ran = false
+    local did = &ran
+    onFiber(|ctx: *FiberContext| {
+        *did = s.read(ctx, |on: *FiberContext| {
+            for p in s.pieces(&String("web"), 0, 5000) { *count += s.open(on, p).unwrap().segment().rows() }
+        })
+    })
+    assert!(ran)
+    assert!(rows == 50 as usize)
+    store.stop()
+}
+
+@test fn refusesPartsOverTheMemoryLimit() {
+    local fake = Fake()
+    local objects: Objects = fake
+    local log = Logger(Level.Error, Format.Json, Output.Stdout)
+    local store = Store(objects, quick(10), &log)
+    assert!(store.start().isOk())
+    local s = &store
+    local full = false
+    local out = &full
+    onFiber(|ctx: *FiberContext| {
+        switch s.append(ctx, onePart("web", 1000, "hello")) {
+            case Result.Ok(_) { }
+            case Result.Err(e) {
+                switch e {
+                    case StoreError.Full { *out = true }
+                    default { }
+                }
+            }
+        }
+    })
+    assert!(full)
+    store.stop()
+}
+
+#endif

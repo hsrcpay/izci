@@ -1,0 +1,107 @@
+// Reads and changes the catalog in the store. See state.xl for what it is.
+from "std" import String, Vec, Option, Result
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "../json" import encode
+from "error" import StoreError
+from "facts" import Facts
+from "objects" import Objects
+from "state" import State, nextState, numberName, numberOf, parseState
+
+/// Other processes win the race for a version only while they change the catalog too, so a few attempts are plenty.
+const ATTEMPTS = 8
+
+export class Catalog {
+    objects: Objects
+    facts: *Facts
+    now: fn() -> i64
+
+    fn init(self, objects: Objects, facts: *Facts, now: fn() -> i64) {
+        self.objects = objects
+        self.facts = facts
+        self.now = now
+    }
+
+    /// Reads the newest version, if it is newer than the known one.
+    fn refresh(self, ctx: *FiberContext) -> Result<bool, StoreError> {
+        for attempt in 0..ATTEMPTS {
+            local names = self.objects.list(ctx, "catalog", &numberName(self.facts.state().get().version))?
+            while !names.isEmpty() && numberOf(names.last()) == 0 { names.pop() }
+            if names.isEmpty() { return Result.Ok(false) }
+            local name = String("catalog/")
+            name.append(names.last())
+            switch self.objects.get(ctx, &name) {
+                case Result.Ok(text) {
+                    self.facts.install(parseState(&text)?)
+                    return Result.Ok(true)
+                }
+                case Result.Err(e) {
+                    switch e {
+                        case StoreError.NotFound { }        // replaced and removed since the listing
+                        default { return Result.Err(e) }
+                    }
+                }
+            }
+        }
+        return Result.Err(StoreError.Failed(String("the catalog changes too often to read it")))
+    }
+}
+
+impl Catalog {
+    /// Writes a new version. `change` edits a copy of the current state, or returns false when there is nothing to change any more, and
+    /// then so does this. It runs again on a newer state when another process was faster.
+    ///
+    /// After an error the version may be there all the same. So nothing that `change` refers to may be removed then.
+    fn commit<F: fn(*State) -> bool>(self: *Catalog, ctx: *FiberContext, change: F) -> Result<bool, StoreError> {
+        for attempt in 0..ATTEMPTS {
+            local next = nextState(self.facts.state().get(), self.now())
+            if !change(&next) { return Result.Ok(false) }
+            local name = String("catalog/")
+            name.append(&numberName(next.version))
+            switch self.objects.create(ctx, &name, &encode(&next)) {
+                case Result.Ok(done) {
+                    self.facts.install(next)
+                    return Result.Ok(true)
+                }
+                case Result.Err(e) {
+                    switch e {
+                        case StoreError.Exists { self.refresh(ctx)? }
+                        default { return Result.Err(e) }
+                    }
+                }
+            }
+        }
+        return Result.Err(StoreError.Failed(String("the catalog changes too often to write it")))
+    }
+}
+
+#if test
+from "std" import assert
+from "fake" import Fake
+
+fn clock() -> i64 { return 1000 }
+
+@test fn twoWritersTakeTurns() {
+    local fake = Fake()
+    local (factsA, factsB) = (Facts(), Facts())
+    local a = Catalog(fake, &factsA, clock)
+    local b = Catalog(fake, &factsB, clock)
+    a.commit(nil, |s: *State| -> bool {
+        s.journalFrom = 5
+        return true
+    }).unwrap()
+    // `b` does not know version 1. It must not lose what `a` wrote.
+    b.commit(nil, |s: *State| -> bool {
+        s.journalFrom += 2
+        return true
+    }).unwrap()
+    assert!(factsB.state().get().version == 2 && factsB.state().get().journalFrom == 7)
+    assert!(a.refresh(nil).unwrap() && !a.refresh(nil).unwrap() && factsA.state().get().journalFrom == 7)
+}
+
+@test fn aChangeCanBecomeNeedless() {
+    local fake = Fake()
+    local facts = Facts()
+    local c = Catalog(fake, &facts, clock)
+    assert!(!c.commit(nil, |s: *State| false).unwrap() && fake.names("catalog").isEmpty())
+}
+#endif

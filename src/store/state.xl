@@ -1,0 +1,124 @@
+// The catalog: what the store consists of. Every change writes the whole state as a new object `catalog/<version>`, and the highest
+// version counts. Two processes that change it at once ask for the same version, and one of them gets `Exists`.
+from "std" import String, Vec, Result, format, assert
+from "std/random" import randomU64
+from "../json" import jsonable, encode, decode
+from "error" import StoreError
+
+const FORMAT = 1
+
+/// A segment that queries read.
+@jsonable
+export class SegmentInfo {
+    name: String            // of the object, without its folder
+    stream: String
+    first: i64              // the times of its first and last row
+    last: i64
+    rows: u64
+    bytes: u64
+}
+
+/// An object that no version uses any more. It stays for a while, because another process may still work with an older version.
+@jsonable
+export class Retired {
+    name: String            // with its folder
+    at: i64                 // when it was replaced
+}
+
+/// The same for the journal entries `first` to `end` - 1.
+@jsonable
+export class RetiredEntries {
+    first: u64
+    end: u64
+    at: i64
+}
+
+@jsonable
+export class ApiKey {
+    id: String
+    name: String
+    hash: String            // SHA-256 of the secret, in hex
+    scopes: Vec<String>     // "ingest", "query", "admin"
+    streams: Vec<String>    // the only ones it may use; none stands for all
+    created: i64
+}
+
+@jsonable
+export class State {
+    format: i64
+    version: u64
+    writer: String          // a new random text in each version, so that no two are alike
+    journalFrom: u64        // the first journal entry whose rows are not in segments
+    segments: Vec<SegmentInfo>
+    retired: Vec<Retired>
+    retiredEntries: Vec<RetiredEntries>
+    keys: Vec<ApiKey>
+}
+
+/// The state of a store without data. No object holds it: the first one has version 1.
+export fn emptyState() -> State {
+    local s = State()
+    s.format = FORMAT
+    s.version = 0
+    s.journalFrom = 1
+    return s
+}
+
+/// A copy to change, with the next version. The one before is retired at `now`.
+export fn nextState(s: *State, now: i64) -> State {
+    local next = decode<State>(encode(s).asStr()).unwrap()
+    next.version = s.version + 1
+    next.writer = randomName()
+    if s.version > 0 {
+        local old = Retired()
+        old.name = format("catalog/{}", &numberName(s.version))
+        old.at = now
+        next.retired.push(old)
+    }
+    return next
+}
+
+export fn parseState(text: *String) -> Result<State, StoreError> {
+    local got = decode<State>(text.asStr())
+    if got.isErr() { return Result.Err(StoreError.Failed(format("the catalog is damaged: {}", &got.unwrapErr()))) }
+    local s = got.unwrap()
+    if s.format != FORMAT { return Result.Err(StoreError.Failed(format("the catalog has format {}, which this version cannot read", s.format))) }
+    return Result.Ok(s)
+}
+
+/// 20 digits, so that names sort like their numbers.
+export fn numberName(n: u64) -> String { return format("{:020}", n) }
+
+/// 16 random hex digits.
+export fn randomName() -> String { return format("{:016x}", randomU64()) }
+
+/// The number of a name that `numberName` made; 0 for any other.
+export fn numberOf(name: *String) -> u64 {
+    if name.length() != 20 { return 0 }
+    local n: u64 = 0
+    for c in name.asStr() {
+        if c < b'0' || c > b'9' { return 0 }
+        n = n * 10 + (c - b'0') as u64
+    }
+    return n
+}
+
+@test fn namesAndNumbers() {
+    assert!(numberName(42).equals("00000000000000000042") && numberOf(&numberName(42)) == 42)
+    assert!(numberOf(&String("42")) == 0 && numberOf(&String("0000000000000000004x")) == 0)
+    assert!(randomName().length() == 16)
+}
+
+@test fn aNewVersionRetiresTheOldOne() {
+    local first = nextState(&emptyState(), 5)
+    assert!(first.version == 1 && first.retired.isEmpty() && first.journalFrom == 1)
+    local second = nextState(&first, 7)
+    assert!(second.version == 2 && second.retired.length() == 1 && !second.writer.equals(&first.writer))
+    assert!(second.retired.get(0).name.equals("catalog/00000000000000000001") && second.retired.get(0).at == 7)
+}
+
+@test fn aStateOfTheFutureIsRefused() {
+    local s = emptyState()
+    s.format = 2
+    assert!(parseState(&encode(&s)).isErr() && parseState(&String("{}")).isErr())
+}

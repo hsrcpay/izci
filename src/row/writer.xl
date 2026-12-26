@@ -1,0 +1,186 @@
+// Writes rows as a segment of xl-column. It knows which columns every segment has, and what happens to a row with too many fields.
+from "std" import String, Vec, Option, HashMap, JsonWriter, assert
+from "std" import toString
+from "github.com/hasirciogluhq/xl-column" import SegmentWriter, ColumnType, Block, Value
+from "row" import Field, Row, TIME, LEVEL, MESSAGE, SERVICE, TRACE_ID, SPAN_ID, REQUEST_ID
+
+/// The Text column that takes, as one JSON object, the fields of a row that found no column. No field can have this name.
+export const REST = "_rest"
+/// A segment has at most this many columns, the one above included.
+export const MAX_COLUMNS = 256
+
+export fn kindOf(v: *Value) -> ColumnType {
+    switch *v {
+        case Value.Int { return ColumnType.Int }
+        case Value.Float { return ColumnType.Float }
+        case Value.Bool { return ColumnType.Bool }
+        case Value.Text { return ColumnType.Text }
+    }
+}
+
+/// Appends a value as JSON. JSON has no infinity and no NaN: they become null.
+export fn putJson(w: *JsonWriter, v: *Value) {
+    switch *v {
+        case Value.Int(n) { w.valueInt(n) }
+        case Value.Float(x) {
+            if x - x != 0.0 { w.valueNull() } else {
+                w.sep()
+                w.out.append(&toString(x))
+            }
+        }
+        case Value.Bool(b) { w.valueBool(b) }
+        case Value.Text(t) { w.valueString(t.asStr()) }
+    }
+}
+
+/// Builds segments of rows that come in the order of their times.
+export class RowWriter {
+    out: SegmentWriter
+    columns: HashMap<String, usize>     // by type and name
+    names: Vec<String>
+    kinds: Vec<ColumnType>
+    // Rows of one sender have the same fields in the same order, so the column of the third field is most often that of the third
+    // field of the row before. This saves the look into `columns`, which has to make a text for it.
+    guesses: Vec<usize>
+    field: usize                        // of the open row, which is looked for next
+    time: usize
+    rest: JsonWriter                    // the fields of the open row without a column
+    hasRest: bool
+    first: i64                          // the times of the first and the last row
+    last: i64
+
+    fn init(self, level: i32) {
+        self.out = SegmentWriter()
+        self.out.level = level
+        self.columns = HashMap<String, usize>()
+        self.names = Vec<String>()
+        self.kinds = Vec<ColumnType>()
+        self.guesses = Vec<usize>()
+        self.rest = JsonWriter()
+        self.start()
+    }
+
+    /// The columns every segment has. Those of ids get a bloom filter.
+    fn start(self) {
+        self.columns.clear()
+        self.names.clear()
+        self.kinds.clear()
+        self.guesses.clear()
+        self.field = 0
+        self.first = 0
+        self.last = 0
+        self.hasRest = false
+        self.time = self.columnOf(&String(TIME), ColumnType.Int)
+        self.columnOf(&String(LEVEL), ColumnType.Text)
+        self.columnOf(&String(SERVICE), ColumnType.Text)
+        self.columnOf(&String(MESSAGE), ColumnType.Text)
+        local ids: [str; 3] = [TRACE_ID, SPAN_ID, REQUEST_ID]
+        for id in ids {
+            local name = String(*id)
+            self.out.idColumn(&name)
+            self.columnOf(&name, ColumnType.Text)
+        }
+    }
+
+    /// The number of a column, which is made when there is room; `MAX_COLUMNS` when there is none.
+    fn columnOf(self, name: *String, kind: ColumnType) -> usize {
+        local place = self.field
+        self.field++
+        if place < self.guesses.length() {
+            local guess = *self.guesses.get(place)
+            if guess < MAX_COLUMNS && *self.kinds.get(guess) == kind && self.names.get(guess).equals(name) { return guess }
+        }
+        local at = self.findColumn(name, kind)
+        if place < self.guesses.length() { self.guesses.set(place, at) } else if place == self.guesses.length() { self.guesses.push(at) }
+        return at
+    }
+
+    fn findColumn(self, name: *String, kind: ColumnType) -> usize {
+        local key = String(1, b'0' + kind as u8)
+        key.append(name)
+        switch self.columns.get(key.clone()) {
+            case Option.Some(at) { return *at }
+            case Option.None { }
+        }
+        if self.names.length() + 1 >= MAX_COLUMNS && !name.equals(REST) { return MAX_COLUMNS }
+        local at = self.out.column(name, kind)          // columns are numbered from 0 in the order they are made
+        self.columns.put(key, at)
+        self.names.push(name.clone())
+        self.kinds.push(kind)
+        return at
+    }
+
+    /// Sets a field of the open row. A second one with the same name and type is left out.
+    fn set(self, name: *String, v: *Value) {
+        local at = self.columnOf(name, kindOf(v))
+        if at == MAX_COLUMNS {
+            self.keepRest(name, v)
+            return
+        }
+        switch *v {
+            case Value.Int(n) { self.out.setInt(at, n) }
+            case Value.Float(x) { self.out.setFloat(at, x) }
+            case Value.Bool(b) { self.out.setBool(at, b) }
+            case Value.Text(t) { self.out.setText(at, &t) }
+        }
+    }
+
+    fn openRest(self) {
+        if self.hasRest { return }
+        self.rest = JsonWriter()
+        self.rest.beginObject()
+        self.hasRest = true
+    }
+
+    fn keepRest(self, name: *String, v: *Value) {
+        self.openRest()
+        self.rest.key(name.asStr())
+        putJson(&self.rest, v)
+    }
+
+    /// Sets the field that a column of another segment has in `row`; nothing when it is null.
+    fn copy(self, name: *String, kind: ColumnType, block: *Block, row: usize) {
+        if block.isNull(row) { return }
+        if name.equals(REST) {
+            // The members move into the object of this row, which may get more of them.
+            local text = block.textAt(row)
+            if text.len <= 2 { return }
+            self.openRest()
+            self.rest.sep()
+            self.rest.out.append(text[1..text.len - 1])
+            return
+        }
+        local at = self.columnOf(name, kind)
+        if at < MAX_COLUMNS { self.out.copy(at, block, row) }
+        else { self.keepRest(name, &block.value(row).unwrap()) }
+    }
+
+    fn endRow(self, time: i64) {
+        if self.hasRest {
+            self.rest.endObject()
+            self.out.setText(self.columnOf(&String(REST), ColumnType.Text), &self.rest.out)
+            self.hasRest = false
+        }
+        if self.out.rows() == 0 { self.first = time }
+        self.last = time
+        self.out.setInt(self.time, time)
+        self.out.endRow()
+        self.field = 0
+    }
+
+    fn add(self, row: *Row) {
+        for f in row.fields { self.set(&f.name, &f.value) }
+        self.endRow(row.time)
+    }
+
+    fn rows(self) -> usize { return self.out.rows() }
+
+    fn size(self) -> usize { return self.out.size() }
+
+    /// The segment. The writer is empty after it and can build another one.
+    fn finish(self) -> String {
+        local bytes = self.out.finish()
+        self.start()
+        return bytes
+    }
+}

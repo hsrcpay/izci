@@ -1,0 +1,14 @@
+[package]
+name = "izci"
+description = "Observability server: takes in, stores and searches logs, on a disk or on S3"
+root = "src"
+
+[dependencies]
+"github.com/hasirciogluhq/xl-cmd" = "v0.1.2"
+"github.com/hasirciogluhq/xl-column" = "v0.1.0"
+"github.com/hasirciogluhq/xl-disk" = "v0.1.0"
+"github.com/hasirciogluhq/xl-fiber" = "v0.4.0"
+"github.com/hasirciogluhq/xl-log" = "v0.1.0"
+"github.com/hasirciogluhq/xl-otlp" = "v0.1.0"
+"github.com/hasirciogluhq/xl-s3" = "v0.1.0"
+"github.com/hasirciogluhq/xl-web" = "v0.4.0"

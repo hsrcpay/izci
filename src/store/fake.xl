@@ -1,0 +1,61 @@
+// Objects in memory, for tests.
+from "std" import String, Vec, Option, Result, HashMap
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "error" import StoreError
+from "objects" import Objects
+
+export class Fake {
+    all: HashMap<String, String>
+    shared: bool
+    failing: bool               // every write fails
+
+    fn init(self) { self.all = HashMap<String, String>() }
+
+    fn names(self, folder: str) -> Vec<String> {
+        local out = Vec<String>()
+        for pair in self.all {
+            local (name, data) = pair
+            if name.startsWith(folder) { out.push(name.slice(folder.len + 1, name.length() - folder.len - 1)) }
+        }
+        out.sort()
+        return out
+    }
+}
+
+impl Objects for Fake {
+    fn put(self, ctx: *FiberContext, name: *String, data: *String) -> Result<bool, StoreError> {
+        if self.failing { return Result.Err(StoreError.Failed(String("out of order"))) }
+        self.all.put(name.clone(), data.clone())
+        return Result.Ok(true)
+    }
+
+    fn create(self, ctx: *FiberContext, name: *String, data: *String) -> Result<bool, StoreError> {
+        if self.all.containsKey(name.clone()) { return Result.Err(StoreError.Exists) }
+        return self.put(ctx, name, data)
+    }
+
+    fn get(self, ctx: *FiberContext, name: *String) -> Result<String, StoreError> {
+        switch self.all.get(name.clone()) {
+            case Option.Some(data) { return Result.Ok(data.clone()) }
+            case Option.None { return Result.Err(StoreError.NotFound) }
+        }
+    }
+
+    fn getRange(self, ctx: *FiberContext, name: *String, offset: u64, n: usize) -> Result<String, StoreError> {
+        local whole = self.get(ctx, name)?
+        return Result.Ok(whole.slice(offset as usize, n))
+    }
+
+    fn list(self, ctx: *FiberContext, folder: str, after: *String) -> Result<Vec<String>, StoreError> {
+        local out = Vec<String>()
+        for name in self.names(folder) { if name.compare(after.asStr()) > 0 { out.push(name.clone()) } }
+        return Result.Ok(out)
+    }
+
+    fn delete(self, ctx: *FiberContext, name: *String) -> Result<bool, StoreError> {
+        self.all.remove(name.clone())
+        return Result.Ok(true)
+    }
+
+    fn isShared(self) -> bool { return self.shared }
+}

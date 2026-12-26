@@ -1,0 +1,448 @@
+// Runs a query: goes through the pieces of a stream, several at a time, and gives the rows that pass the filters to a sink.
+from "std" import String, Vec, Option, Result, JsonWriter, sysClockNanos
+from "github.com/hasirciogluhq/xl-column" import ColumnType, Value
+from "github.com/hasirciogluhq/xl-fiber/group" import TaskGroup
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-log" import Logger, error, field
+from "../row/row" import TIME
+from "../store/index" import Piece, PieceReader, Store, StoreError, describe
+from "groups" import GroupSink
+from "match" import Matcher
+from "query" import Filter, Query, parseQuery
+from "rowgroup" import RowGroup
+from "rows" import Hit, RowSink, readRows
+from "sink" import Sink
+
+export { Query, Filter, parseQuery, parseFilters } from "query"
+
+/// Pieces that are read at the same time. More would help on S3 only, and each takes memory.
+const ABREAST = 8
+
+
+/// The state of one query, on the stack of the fiber that runs it.
+class Scan {
+    ctx: *FiberContext
+    store: *Store
+    log: *Logger
+    query: *Query
+    pieces: *Vec<Piece>
+    sink: Sink
+    deadline: i64
+    next: usize             // the first piece nobody has taken
+    done: usize             // pieces that were read
+    partial: bool
+    failure: Option<StoreError>
+    rows: u64               // looked at
+    bytes: u64              // read from the store
+
+    fn isLate(self) -> bool {
+        if sysClockNanos() < self.deadline { return false }
+        self.partial = true
+        return true
+    }
+
+    /// Goes through pieces until none is left.
+    fn work(self) {
+        while self.next < self.pieces.length() && !self.isLate() {
+            local i = self.next
+            self.next++
+            local piece = self.pieces.get(i)
+            if !self.sink.wants(piece.first, piece.last) { continue }
+            switch self.readPiece(piece, i) {
+                case Result.Ok(_) { self.done++ }
+                case Result.Err(e) { self.fail(piece, e) }
+            }
+        }
+    }
+
+    /// One damaged segment must not hide all the others: the answer is partial then.
+    fn fail(self, piece: *Piece, e: StoreError) {
+        error(self.log, "a segment cannot be read", field("segment", &piece.name), field("error", &describe(&e)))
+        self.partial = true
+        self.failure = Option.Some(e)
+    }
+
+    fn readPiece(self, piece: *Piece, number: usize) -> Result<bool, StoreError> {
+        local reader = self.store.open(self.ctx, piece)?
+        local result = self.readGroups(&reader, piece, number)
+        self.bytes += reader.bytesRead()
+        return result
+    }
+
+    fn readGroups(self, reader: *PieceReader, piece: *Piece, number: usize) -> Result<bool, StoreError> {
+        local matchers = Vec<Matcher>()
+        for f in self.query.filters { matchers.push(Matcher(f, reader)) }
+        local groups = reader.segment().groupCount()
+        for n in 0..groups {
+            if self.isLate() { return Result.Ok(true) }
+            local g = RowGroup(reader, self.query.oldestFirst ? n : groups - 1 - n)
+            self.readGroup(&g, &matchers, number)?
+            self.ctx.yieldNow()                 // other queries run on this thread too
+        }
+        return Result.Ok(true)
+    }
+
+    fn readGroup(self, g: *RowGroup, matchers: *Vec<Matcher>, number: usize) -> Result<bool, StoreError> {
+        local (first, last) = timesOf(g)
+        if last < self.query.first || first > self.query.last || !self.sink.wants(first, last) { return Result.Ok(false) }
+        for m in *matchers { if !m.mayPass(g)? { return Result.Ok(false) } }
+        self.rows += g.rows as u64
+        local mask = Vec<bool>()
+        mask.reserve(g.rows)
+        if first >= self.query.first && last <= self.query.last {
+            for i in 0..g.rows { mask.push(true) }
+        } else {
+            for t in g.times()?.ints() { mask.push(*t >= self.query.first && *t <= self.query.last) }
+        }
+        for m in *matchers { if !m.narrow(g, &mask)? { return Result.Ok(false) } }
+        return self.sink.take(g, number, &mask)
+    }
+
+    /// Reads the rows of the hits from `offset` on, as JSON objects.
+    fn collect(self, hits: *Vec<Hit>, offset: usize) -> Result<Vec<String>, StoreError> {
+        local out = Vec<String>()
+        for i in offset..hits.length() { out.push(String()) }
+        local places = Vec<usize>()                 // the pieces that have hits
+        for i in offset..hits.length() {
+            local known = false
+            for p in places { if *p == hits.get(i).piece { known = true } }
+            if !known { places.push(hits.get(i).piece) }
+        }
+        local next = 0 as usize
+        local failure: Option<StoreError> = Option.None
+        local (me, at, all, into, wrong) = (self, &next, &places, &out, &failure)
+        local group = TaskGroup(self.ctx)
+        for n in 0..ABREAST {
+            group.spawn(move || {
+                while *at < all.length() {
+                    local piece = *all.get(*at)
+                    *at += 1
+                    switch me.collectPiece(hits, offset, piece, into) {
+                        case Result.Ok(_) { }
+                        case Result.Err(e) { *wrong = Option.Some(e) }
+                    }
+                }
+            })
+        }
+        group.wait()
+        switch failure {
+            case Option.Some(e) { return Result.Err(StoreError.Failed(describe(&e))) }
+            case Option.None { return Result.Ok(out) }
+        }
+    }
+
+    fn collectPiece(self, hits: *Vec<Hit>, offset: usize, piece: usize, into: *Vec<String>) -> Result<bool, StoreError> {
+        local reader = self.store.open(self.ctx, self.pieces.get(piece))?
+        for group in 0..reader.segment().groupCount() {
+            local rows = Vec<usize>()
+            local places = Vec<usize>()
+            for i in offset..hits.length() {
+                local h = hits.get(i)
+                if h.piece == piece && h.group == group {
+                    rows.push(h.row)
+                    places.push(i - offset)
+                }
+            }
+            if rows.isEmpty() { continue }
+            local texts = readRows(&RowGroup(&reader, group), &rows)?
+            for p, i in places { into.set(*p, texts.get(i).clone()) }
+        }
+        self.bytes += reader.bytesRead()
+        return Result.Ok(true)
+    }
+}
+
+/// The times of the first and the last row of a group.
+fn timesOf(g: *RowGroup) -> (i64, i64) {
+    local (low, high) = (-9223372036854775807 as i64, 9223372036854775807 as i64)
+    switch g.segment.find(&String(TIME), ColumnType.Int) {
+        case Option.Some(column) {
+            switch *g.segment.range(column, g.index) {
+                case Option.Some(range) {
+                    switch range.low { case Value.Int(n) { low = n } default { } }
+                    switch range.high { case Value.Int(n) { high = n } default { } }
+                }
+                case Option.None { }
+            }
+        }
+        case Option.None { }
+    }
+    return (low, high)
+}
+
+/// Starts a scan and waits until it is over.
+fn run(scan: *Scan) -> Result<bool, StoreError> {
+    local group = TaskGroup(scan.ctx)
+    for i in 0..ABREAST { group.spawn(move || { scan.work() }) }
+    group.wait()
+    // With nothing read at all it is not one segment that is damaged.
+    if scan.done > 0 { return Result.Ok(true) }
+    switch scan.failure {
+        case Option.Some(e) { return Result.Err(StoreError.Failed(describe(&e))) }
+        case Option.None { return Result.Ok(true) }
+    }
+}
+
+fn scanOf(ctx: *FiberContext, store: *Store, query: *Query, pieces: *Vec<Piece>, sink: Sink, deadline: i64) -> Scan {
+    local s = Scan()
+    s.ctx = ctx
+    s.store = store
+    s.log = store.log
+    s.query = query
+    s.pieces = pieces
+    s.sink = sink
+    s.deadline = deadline
+    s.failure = Option.None
+    return s
+}
+
+/// The rows among `pieces` that a query for rows asks for, as JSON objects. For whoever has the pieces already.
+export fn rowsOf(ctx: *FiberContext, store: *Store, query: *Query, pieces: *Vec<Piece>, deadline: i64) -> Result<Vec<String>, StoreError> {
+    local rows = RowSink(query.offset + query.limit, query.oldestFirst)
+    local sink: Sink = rows
+    local scan = scanOf(ctx, store, query, pieces, sink, deadline)
+    run(&scan)?
+    return scan.collect(&rows.hits, query.offset)
+}
+
+/// Runs a query inside `Store.read` and gives the body of the answer. After `deadline` it answers with what it has.
+export fn answer(ctx: *FiberContext, store: *Store, query: *Query, deadline: i64) -> Result<String, StoreError> {
+    local started = sysClockNanos()
+    local pieces = store.pieces(&query.stream, query.first, query.last)
+    pieces.sortBy(query.oldestFirst ? oldestPiece : newestPiece)
+    local w = JsonWriter()
+    w.beginObject()
+    local more = false
+    local rows = RowSink(query.offset + query.limit + 1, query.oldestFirst)     // one more, to know whether there is more
+    local groups = GroupSink(query)
+    local forRows: Sink = rows
+    local forGroups: Sink = groups
+    local scan = scanOf(ctx, store, query, &pieces, query.isGrouped() ? forGroups : forRows, deadline)
+    run(&scan)?
+    if query.isGrouped() {
+        w.key("groups")
+        more = groups.write(&w)
+        if groups.overflow { scan.partial = true }
+    } else {
+        more = rows.hits.length() > query.offset + query.limit
+        if more { rows.hits.truncate(query.offset + query.limit) }
+        w.key("rows")
+        w.beginArray()
+        if query.offset < rows.hits.length() {
+            for text in scan.collect(&rows.hits, query.offset)? {
+                w.sep()
+                w.out.append(text)
+            }
+        }
+        w.endArray()
+    }
+    w.key("more")
+    w.valueBool(more)
+    w.key("partial")
+    w.valueBool(scan.partial)
+    w.key("scannedRows")
+    w.valueInt(scan.rows as i64)
+    w.key("scannedBytes")
+    w.valueInt(scan.bytes as i64)
+    w.key("tookMs")
+    w.valueInt((sysClockNanos() - started) / 1000000)
+    w.endObject()
+    return Result.Ok(w.out.clone())
+}
+
+fn newestPiece(a: *Piece, b: *Piece) -> i32 { return a.last != b.last ? (a.last > b.last ? -1 : 1) : a.name.compare(b.name.asStr()) }
+
+fn oldestPiece(a: *Piece, b: *Piece) -> i32 { return a.first != b.first ? (a.first < b.first ? -1 : 1) : a.name.compare(b.name.asStr()) }
+
+#if test
+from "std" import assert, format
+from "github.com/hasirciogluhq/xl-fiber/multi" import Runtime
+from "github.com/hasirciogluhq/xl-log" import Format, Level, Output
+from "../ingest/intake" import Intake, Rules
+from "../ingest/json" import readRecords
+from "../store/fake" import Fake
+from "../store/index" import Objects, StoreSettings
+
+const START = 1798200000000000000 as i64        // 2026-12-25T12:00:00Z
+
+/// A store in memory with one stream, and a thread that asks it.
+class Bench {
+    fake: Fake
+    log: Logger
+    store: Store
+    rt: Runtime
+    rules: Rules
+
+    fn init(self) {
+        self.fake = Fake()
+        self.log = Logger(Level.Error, Format.Json, Output.Stdout)
+        local objects: Objects = self.fake
+        self.store = Store(objects, StoreSettings { flushMs: 0, memoryLimit: 1000000000, retentionDays: 0, readers: 1 }, &self.log)
+        self.rt = Runtime(1)
+        self.rules = Rules { secrets: Vec<String>(), retentionDays: 0 }
+        self.store.start().unwrap()
+    }
+
+    fn drop(self) {
+        self.store.stop()
+        self.rt.shutdown()
+    }
+
+    /// Takes one request.
+    fn send(self, records: *String) {
+        local me = self
+        self.rt.blockOn(|ctx: *FiberContext| {
+            local intake = Intake(&me.rules, START)
+            readRecords(records.asStr(), &intake).unwrap()
+            me.store.append(ctx, intake.part(&String("s")).unwrap().unwrap()).unwrap()
+        })
+    }
+
+    fn send(self, records: str) { self.send(&String(records)) }
+
+    /// Moves everything into segments.
+    fn settle(self) {
+        local me = self
+        self.rt.blockOn(|ctx: *FiberContext| { me.store.runOn(1, ctx, |on: *FiberContext| { me.store.upkeep.moveJournal(on, true).unwrap() }) })
+    }
+
+    /// The answer to a query over the whole day, up to its counters.
+    fn ask(self, members: str) -> String {
+        local text = format("{{\"stream\":\"s\",\"from\":\"2026-12-25T00:00:00Z\",\"to\":\"2026-12-26T00:00:00Z\"{}}}", members)
+        local q = parseQuery(&text).unwrap()
+        local out = String()
+        local (me, query, into) = (self, &q, &out)
+        self.rt.blockOn(|ctx: *FiberContext| {
+            me.store.read(ctx, |on: *FiberContext| { *into = answer(on, &me.store, query, sysClockNanos() + 60000000000).unwrap() })
+        })
+        return out.slice(0, out.find(",\"scannedRows\"") as usize)
+    }
+
+    /// The same question before and after the rows have moved into a segment.
+    fn expect(self, members: str, want: str) {
+        local got = self.ask(members)
+        if !got.equals(want) { println("asked {}\n  got {}\n want {}", members, &got, want) }
+        assert!(got.equals(want))
+    }
+}
+
+from "std" import println
+
+fn eventsBench() -> *Bench {
+    local b = new Bench()
+    b.send("[{\"timestamp\":\"2026-12-25T10:00:00Z\",\"level\":\"info\",\"message\":\"Started\",\"ms\":5},{\"timestamp\":\"2026-12-25T10:00:02Z\",\"level\":\"error\",\"message\":\"it FAILED\",\"ms\":2.5}]")
+    b.send("{\"timestamp\":\"2026-12-25T10:01:01Z\",\"level\":\"error\",\"message\":\"failed again\",\"ms\":\"7\",\"trace_id\":\"t1\",\"ok\":true}")
+    return b
+}
+
+const NO = "{\"rows\":[],\"more\":false,\"partial\":false"
+const A = "{\"time\":\"2026-12-25T10:00:00.000Z\",\"level\":\"info\",\"message\":\"Started\",\"ms\":5}"
+const B = "{\"time\":\"2026-12-25T10:00:02.000Z\",\"level\":\"error\",\"message\":\"it FAILED\",\"ms\":2.5}"
+const C = "{\"time\":\"2026-12-25T10:01:01.000Z\",\"level\":\"error\",\"message\":\"failed again\",\"trace_id\":\"t1\",\"ms\":\"7\",\"ok\":true}"
+
+fn expectRows(b: *Bench, members: str, rows: *[str; 3], more: bool) {
+    local want = String("{\"rows\":[")
+    local any = false
+    for r in *rows {
+        if (*r).len == 0 { continue }
+        if any { want.append(",") }
+        want.append(*r)
+        any = true
+    }
+    want.append(format("],\"more\":{},\"partial\":false", more))
+    b.expect(members, want.asStr())
+}
+
+fn filter(field: str, op: str, value: str) -> String {
+    return format(",\"filters\":[{{\"field\":\"{}\",\"op\":\"{}\",\"value\":{}}}]", field, op, value)
+}
+
+fn rowQueries(b: *Bench) {
+    expectRows(b, "", &[C, B, A], false)
+    expectRows(b, ",\"order\":\"asc\"", &[A, B, C], false)
+    expectRows(b, ",\"limit\":2", &[C, B, ""], true)
+    expectRows(b, ",\"limit\":2,\"offset\":2", &[A, "", ""], false)
+    expectRows(b, ",\"offset\":5", &["", "", ""], false)
+    expectRows(b, filter("level", "eq", "\"error\"").asStr(), &[C, B, ""], false)
+    expectRows(b, filter("level", "ne", "\"error\"").asStr(), &[A, "", ""], false)
+    expectRows(b, filter("level", "eq", "[\"info\",\"error\"]").asStr(), &[C, B, A], false)
+    expectRows(b, filter("message", "contains", "\"Failed\"").asStr(), &[C, B, ""], false)
+    expectRows(b, filter("message", "not_contains", "\"failed\"").asStr(), &[A, "", ""], false)
+    expectRows(b, filter("trace_id", "eq", "\"t1\"").asStr(), &[C, "", ""], false)
+    expectRows(b, filter("trace_id", "eq", "\"t2\"").asStr(), &["", "", ""], false)
+    expectRows(b, filter("trace_id", "missing", "0").asStr(), &[B, A, ""], false)
+    expectRows(b, filter("ok", "eq", "true").asStr(), &[C, "", ""], false)
+    expectRows(b, filter("ms", "gt", "2").asStr(), &[B, A, ""], false)
+    expectRows(b, filter("ms", "lte", "2.5").asStr(), &[B, "", ""], false)
+    expectRows(b, filter("ms", "eq", "5.0").asStr(), &[A, "", ""], false)
+    expectRows(b, filter("ms", "eq", "\"5\"").asStr(), &[A, "", ""], false)
+    expectRows(b, filter("ms", "eq", "7").asStr(), &[C, "", ""], false)
+    expectRows(b, filter("nothing", "eq", "7").asStr(), &["", "", ""], false)
+}
+
+fn groupQueries(b: *Bench) {
+    b.expect(",\"groupBy\":[\"level\"],\"aggregates\":[{\"fn\":\"sum\",\"field\":\"ms\"},{\"fn\":\"count\",\"field\":\"ms\"}]",
+        "{\"groups\":[{\"by\":{\"level\":\"error\"},\"count\":2,\"values\":[2.5,2]},{\"by\":{\"level\":\"info\"},\"count\":1,\"values\":[5.0,1]}],\"more\":false,\"partial\":false")
+    b.expect(",\"interval\":\"1m\"",
+        "{\"groups\":[{\"time\":\"2026-12-25T10:00:00.000Z\",\"by\":{},\"count\":2,\"values\":[]},{\"time\":\"2026-12-25T10:01:00.000Z\",\"by\":{},\"count\":1,\"values\":[]}],\"more\":false,\"partial\":false")
+    b.expect(",\"groupBy\":[\"ok\",\"ms\"],\"limit\":2",
+        "{\"groups\":[{\"by\":{\"ok\":\"true\",\"ms\":\"7\"},\"count\":1,\"values\":[]},{\"by\":{\"ok\":null,\"ms\":\"2.5\"},\"count\":1,\"values\":[]}],\"more\":true,\"partial\":false")
+    b.expect(",\"aggregates\":[{\"fn\":\"min\",\"field\":\"ms\"},{\"fn\":\"max\",\"field\":\"ms\"},{\"fn\":\"avg\",\"field\":\"ms\"},{\"fn\":\"max\",\"field\":\"x\"}]",
+        "{\"groups\":[{\"by\":{},\"count\":3,\"values\":[2.5,5.0,3.75,null]}],\"more\":false,\"partial\":false")
+}
+
+@test fn findsRowsInTheJournalAndInSegments() {
+    local b = eventsBench()
+    defer delete b
+    rowQueries(b)
+    groupQueries(b)
+    b.settle()
+    assert!(b.store.facts.recents().isEmpty())
+    rowQueries(b)
+    groupQueries(b)
+}
+
+@test fn anEmptyStreamHasNoRows() {
+    local b = new Bench()
+    defer delete b
+    b.expect("", NO)
+    b.expect(",\"interval\":\"1h\"", "{\"groups\":[],\"more\":false,\"partial\":false")
+}
+
+/// 300 fields do not fit into the columns; the last ones are in the column `_rest`.
+@test fn findsFieldsWithoutAColumn() {
+    local b = new Bench()
+    defer delete b
+    local text = String("{\"timestamp\":\"2026-12-25T10:00:00Z\"")
+    for i in 0..300 { text.append(format(",\"f{}\":{}", i, i)) }
+    text.append("}")
+    b.send(&text)
+    b.settle()
+    assert!(b.ask(filter("f299", "eq", "299").asStr()).contains("\"f298\":298,\"f299\":299}]"))
+    b.expect(filter("f299", "eq", "298").asStr(), NO)
+    b.expect(",\"groupBy\":[\"f299\"],\"aggregates\":[{\"fn\":\"sum\",\"field\":\"f298\"}]",
+        "{\"groups\":[{\"by\":{\"f299\":\"299\"},\"count\":1,\"values\":[298.0]}],\"more\":false,\"partial\":false")
+}
+
+/// More than one row group and several pieces: the counts and the newest rows must still be right.
+@test fn manyRowsOverManyGroups() {
+    local b = new Bench()
+    defer delete b
+    for part in 0..5 {
+        local text = String("[")
+        for i in 0..6000 {
+            local n = (i * 5 + part) as i64         // the pieces overlap in time
+            if i > 0 { text.append(",") }
+            text.append(format("{{\"ts\":{},\"n\":{},\"level\":\"{}\"}}", START / 1000000 - n, n, n % 3 == 0 ? "info" : "warn"))
+        }
+        text.append("]")
+        b.send(&text)
+        if part == 3 { b.settle() }
+    }
+    b.expect(",\"groupBy\":[\"level\"]",
+        "{\"groups\":[{\"by\":{\"level\":\"warn\"},\"count\":20000,\"values\":[]},{\"by\":{\"level\":\"info\"},\"count\":10000,\"values\":[]}],\"more\":false,\"partial\":false")
+    b.expect(",\"limit\":2,\"offset\":9998",
+        "{\"rows\":[{\"time\":\"2026-12-25T11:59:50.002Z\",\"level\":\"warn\",\"n\":9998},{\"time\":\"2026-12-25T11:59:50.001Z\",\"level\":\"info\",\"n\":9999}],\"more\":true,\"partial\":false")
+    b.expect(filter("n", "eq", "29999").asStr(), "{\"rows\":[{\"time\":\"2026-12-25T11:59:30.001Z\",\"level\":\"warn\",\"n\":29999}],\"more\":false,\"partial\":false")
+}
+#endif

@@ -1,0 +1,164 @@
+// Turns the records of an OTLP request into rows with the names plain JSON logs use, so that one query finds both.
+from "std" import String, Vec, JsonWriter, format, hexEncode, base64Encode, base64EncodedLen
+from "github.com/hasirciogluhq/xl-column" import Value
+from "github.com/hasirciogluhq/xl-otlp" import Value as OtlpValue, ExportLogsServiceRequest, KeyValue, Level, LogRecord, Resource, attribute
+from "../row/row" import Field, Row, rowAt, LEVEL, MESSAGE, SERVICE, SPAN_ID, TRACE_ID
+from "../row/writer" import putJson
+from "intake" import Intake
+
+const SERVICE_NAME = "service.name"
+/// Maps inside maps deeper than this become JSON text.
+const FLAT_DEPTH = 32
+
+export fn takeLogs(logs: *ExportLogsServiceRequest, into: *Intake) {
+    for r in logs.resourceLogs {
+        for s in r.scopeLogs {
+            for record in s.logRecords { into.add(rowOf(record, &r.resource, &s.scope.name, into.now)) }
+        }
+    }
+}
+
+fn rowOf(record: *LogRecord, resource: *Resource, scope: *String, now: i64) -> Row {
+    local time = record.time()
+    local row = rowAt(time == 0 || time > 9223372036854775807 ? now : time as i64)
+    local level = nameOf(record.level())
+    if level.len > 0 { row.putText(LEVEL, &String(level)) }
+    else if record.severityText.length() > 0 { row.putText(LEVEL, &record.severityText) }
+    putBody(&row, &record.body.value)
+    local service = attribute(&resource.attributes, SERVICE_NAME)
+    if service != nil { put(&row, String(SERVICE), service, FLAT_DEPTH) }
+    if record.traceId.length() > 0 { row.putText(TRACE_ID, &hexOf(&record.traceId)) }
+    if record.spanId.length() > 0 { row.putText(SPAN_ID, &hexOf(&record.spanId)) }
+    if record.eventName.length() > 0 { row.putText("event_name", &record.eventName) }
+    if scope.length() > 0 { row.putText("scope", scope) }
+    putAll(&row, "", &record.attributes, 0)
+    for a in resource.attributes {
+        if !a.key.equals(SERVICE_NAME) { put(&row, format("resource.{}", &a.key), &a.value.value, 0) }
+    }
+    return row
+}
+
+fn nameOf(level: Level) -> str {
+    switch level {
+        case Level.Unspecified { return "" }
+        case Level.Trace { return "trace" }
+        case Level.Debug { return "debug" }
+        case Level.Info { return "info" }
+        case Level.Warn { return "warn" }
+        case Level.Error { return "error" }
+        case Level.Fatal { return "fatal" }
+    }
+}
+
+/// The body is the message. A structured body gives its fields to the row.
+fn putBody(row: *Row, body: *OtlpValue) {
+    switch *body {
+        case OtlpValue.Map(map) { putAll(row, "", &map.values, 0) }
+        case OtlpValue.Text(text) { row.putText(MESSAGE, &text) }
+        case OtlpValue.None { }
+        case OtlpValue.Bool, OtlpValue.Int, OtlpValue.Double, OtlpValue.List, OtlpValue.Bytes { row.putText(MESSAGE, &jsonOf(body)) }
+    }
+}
+
+/// A name the row has already keeps its first value.
+fn putAll(row: *Row, prefix: str, attributes: *Vec<KeyValue>, depth: usize) {
+    for a in *attributes {
+        local name = String(prefix)
+        name.append(&a.key)
+        put(row, name, &a.value.value, depth)
+    }
+}
+
+fn put(row: *Row, name: String, v: *OtlpValue, depth: usize) {
+    switch *v {
+        case OtlpValue.None { }
+        case OtlpValue.Map(map) {
+            if depth < FLAT_DEPTH {
+                local members = &map.values
+                putAll(row, format("{}.", &name).asStr(), members, depth + 1)
+            } else { keep(row, name, Value.Text(jsonOf(v))) }
+        }
+        case OtlpValue.Text(text) { keep(row, name, Value.Text(text.clone())) }
+        case OtlpValue.Bool(b) { keep(row, name, Value.Bool(b)) }
+        case OtlpValue.Int(n) { keep(row, name, Value.Int(n)) }
+        case OtlpValue.Double(x) { keep(row, name, Value.Float(x)) }
+        case OtlpValue.List { keep(row, name, Value.Text(jsonOf(v))) }
+        case OtlpValue.Bytes(data) { keep(row, name, Value.Text(base64Of(&data))) }
+    }
+}
+
+fn keep(row: *Row, name: String, value: Value) {
+    if !row.has(name.asStr()) { row.fields.push(Field { name: name, value: value }) }
+}
+
+fn hexOf(bytes: *String) -> String {
+    local out = String(bytes.length() * 2, b'0')
+    hexEncode(bytes.cstr(), bytes.length(), out.cstr())
+    return out
+}
+
+fn base64Of(bytes: *String) -> String {
+    local out = String(base64EncodedLen(bytes.length()), b'=')
+    base64Encode(bytes.cstr(), bytes.length(), out.cstr())
+    return out
+}
+
+fn jsonOf(v: *OtlpValue) -> String {
+    local w = JsonWriter()
+    writeJson(&w, v)
+    return w.out.clone()
+}
+
+/// The depth is bounded by the limits of the OTLP reader.
+fn writeJson(w: *JsonWriter, v: *OtlpValue) {
+    switch *v {
+        case OtlpValue.None { w.valueNull() }
+        case OtlpValue.Text(text) { w.valueString(text.asStr()) }
+        case OtlpValue.Bool(b) { w.valueBool(b) }
+        case OtlpValue.Int(n) { w.valueInt(n) }
+        case OtlpValue.Double(x) { putJson(w, &Value.Float(x)) }
+        case OtlpValue.Bytes(data) { w.valueString(base64Of(&data).asStr()) }
+        case OtlpValue.List(list) {
+            local items = &list.values
+            w.beginArray()
+            for item in *items { writeJson(w, &item.value) }
+            w.endArray()
+        }
+        case OtlpValue.Map(map) {
+            local members = &map.values
+            w.beginObject()
+            for a in *members {
+                w.key(a.key.asStr())
+                writeJson(w, &a.value.value)
+            }
+            w.endObject()
+        }
+    }
+}
+
+#if test
+from "std" import assert
+from "github.com/hasirciogluhq/xl-otlp" import Encoding, readLogs
+from "intake" import testRules
+
+@test fn recordsGetTheNamesOfJsonLogs() {
+    local body = String("{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"api\"}},{\"key\":\"host\",\"value\":{\"stringValue\":\"h1\"}}]},")
+    body.append("\"scopeLogs\":[{\"scope\":{\"name\":\"lib\"},\"logRecords\":[{\"timeUnixNano\":\"1000\",\"severityNumber\":13,\"severityText\":\"WARNING\",\"body\":{\"stringValue\":\"slow\"},")
+    body.append("\"traceId\":\"5b8efff798038103d269b633813fc60c\",\"attributes\":[{\"key\":\"n\",\"value\":{\"intValue\":\"7\"}},{\"key\":\"message\",\"value\":{\"stringValue\":\"other\"}},")
+    body.append("{\"key\":\"m\",\"value\":{\"kvlistValue\":{\"values\":[{\"key\":\"x\",\"value\":{\"arrayValue\":{\"values\":[{\"boolValue\":true},{\"doubleValue\":0.5}]}}}]}}}]}]}]}]}")
+    local logs = readLogs(&body, Encoding.Json).unwrap()
+    local rules = testRules()
+    rules.retentionDays = 0
+    local intake = Intake(&rules, 5000)
+    takeLogs(&logs, &intake)
+    local w = JsonWriter()
+    w.beginObject()
+    for f in intake.rows.get(0).fields {
+        w.key(f.name.asStr())
+        putJson(&w, &f.value)
+    }
+    w.endObject()
+    assert!(intake.rows.get(0).time == 1000)
+    assert!(w.out.equals("{\"level\":\"warn\",\"message\":\"slow\",\"service\":\"api\",\"trace_id\":\"5b8efff798038103d269b633813fc60c\",\"scope\":\"lib\",\"n\":7,\"m.x\":\"[true,0.5]\",\"resource.host\":\"h1\"}"))
+}
+#endif
