@@ -63,6 +63,61 @@ export class Session {
     expires: i64
 }
 
+/// An alert: what is checked, and when that is worth a message. `src/alert/` reads and checks it.
+@jsonable
+export class AlertRule {
+    id: String
+    name: String
+    source: String          // "logs", "traces" or "metrics"
+    stream: String
+    filters: String         // as in a query, a JSON array
+    measure: String         // what of the rows: "count", "avg", "p95", ...; empty for the default of a metric
+    field: String           // of a log measure
+    metric: String          // of the metrics source
+    op: String              // "above", "below" or "no_data"
+    threshold: f64
+    windowSeconds: i64      // what one check looks back at
+    forSeconds: i64         // how long the condition must hold before the alert fires
+    severity: String        // "warning" or "critical"
+    channels: Vec<String>   // ids
+    enabled: bool
+    created: i64
+    revision: i64           // when it was changed last: a check of an older one does not count
+}
+
+/// Where notifications go. The address is a secret: the API shows only its host.
+@jsonable
+export class AlertChannel {
+    id: String
+    name: String
+    kind: String            // "webhook" or "slack"
+    url: String
+    created: i64
+}
+
+/// Where a rule stands. There is none for a rule that was never anything but normal.
+@jsonable
+export class AlertStatus {
+    rule: String            // id
+    state: String           // "normal", "pending", "firing", "resolved" or "error"
+    since: i64
+    error: String           // why the last check failed; empty when it did not
+}
+
+/// One time a rule fired.
+@jsonable
+export class Incident {
+    id: String
+    rule: String
+    name: String            // of the rule at that time
+    severity: String
+    startedAt: i64
+    endedAt: i64            // 0 while it fires
+    value: f64              // what was measured when it started
+    peak: f64               // the furthest from the threshold, known when it ends
+    notifyError: String     // why a message about it was not delivered; empty when all were
+}
+
 @jsonable
 export class State {
     format: i64
@@ -75,6 +130,10 @@ export class State {
     keys: Vec<ApiKey>
     @optional users: Vec<User>          // not in a catalog of 0.1
     @optional sessions: Vec<Session>
+    @optional rules: Vec<AlertRule>     // not in a catalog before alerts
+    @optional channels: Vec<AlertChannel>
+    @optional statuses: Vec<AlertStatus>
+    @optional incidents: Vec<Incident>
 }
 
 /// The state of a store without data. No object holds it: the first one has version 1.

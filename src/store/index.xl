@@ -16,7 +16,7 @@ from "facts" import Facts, News, StreamInfo
 from "journal" import Part, partOf
 from "objects" import Objects
 from "piece" import Piece, PieceReader, openPiece
-from "state" import ApiKey, State, randomName
+from "state" import ApiKey, State, numberName, randomName
 from "upkeep" import Upkeep
 from "writer" import JournalWriter, Waiting
 
@@ -25,7 +25,7 @@ export { News, StreamInfo } from "facts"
 export { Part, partOf } from "journal"
 export { Objects } from "objects"
 export { Piece, PieceReader, pieceOfPart } from "piece"
-export { ApiKey, Session, State, User, emptyState, randomName } from "state"
+export { AlertChannel, AlertRule, AlertStatus, ApiKey, Incident, Session, State, User, emptyState, randomName } from "state"
 export { Disk, openDisk } from "disk"
 export { S3, S3Settings } from "s3"
 
@@ -134,7 +134,7 @@ export class Store {
     fn append(self, ctx: *FiberContext, part: Part) -> Result<bool, StoreError> {
         local bytes = part.size()
         if !self.facts.admit(bytes, self.settings.memoryLimit) { return Result.Err(StoreError.Full) }
-        local me = Waiting(arcOf(part))
+        local me = Waiting(Option.Some(arcOf(part)))
         me.finished.prepare(ctx.running())
         if !self.writer.incoming.trySend(&me) {
             self.facts.release(bytes)
@@ -146,6 +146,47 @@ export class Store {
             case Option.Some(e) { return Result.Err(StoreError.Failed(describe(&e))) }
             case Option.None { return Result.Ok(true) }
         }
+    }
+
+    /// Reads what other servers on the same data have stored since the last look. Nothing to do with a disk.
+    fn freshen(self, ctx: *FiberContext) -> Result<bool, StoreError> {
+        if !self.objects.isShared() { return Result.Ok(true) }
+        local me = Waiting(Option.None)
+        me.finished.prepare(ctx.running())
+        if !self.writer.incoming.trySend(&me) { return Result.Err(StoreError.Failed(String("the store is stopping"))) }
+        ctx.shield(|| { ctx.waitSignal(&me.finished) })
+        switch me.failure {
+            case Option.Some(e) { return Result.Err(StoreError.Failed(describe(&e))) }
+            case Option.None { return Result.Ok(true) }
+        }
+    }
+
+    /// Whether this server is the one to do job number `turn` of `kind`: of several on the same data one gets true. With a disk there
+    /// is only one. The marks of older turns are removed.
+    fn claim(self, ctx: *FiberContext, kind: str, turn: u64) -> Result<bool, StoreError> {
+        if !self.objects.isShared() { return Result.Ok(true) }
+        local name = format("{}/{}", kind, &numberName(turn))
+        switch self.objects.create(ctx, &name, &randomName()) {
+            case Result.Ok(done) { }
+            case Result.Err(e) {
+                switch e {
+                    case StoreError.Exists { return Result.Ok(false) }
+                    default { return Result.Err(e) }
+                }
+            }
+        }
+        // A mark that stays costs nothing but its place, so a failure to remove it is not one of the job.
+        switch self.objects.list(ctx, kind, &String()) {
+            case Result.Ok(names) {
+                for old in names {
+                    if old.compare(numberName(turn > 2 ? turn - 2 : 0).asStr()) < 0 {
+                        local gone = self.objects.delete(ctx, &format("{}/{}", kind, old))
+                    }
+                }
+            }
+            case Result.Err(e) { }
+        }
+        return Result.Ok(true)
     }
 
     /// Counts memory that a request needs before it has a part, such as for its body; false when there is not enough. `unreserve` with

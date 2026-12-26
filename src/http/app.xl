@@ -2,6 +2,7 @@
 from "std" import String, Vec, Option, Result, format, sysClockNanos
 from "github.com/hasirciogluhq/xl-log" import Logger, error, field
 from "github.com/hasirciogluhq/xl-web" import Next, Problem, Request, Response, bytes, problem
+from "../alert/index" import Alerts
 from "../auth/keys" import Admin, Grant, Scope, grantOf, scopeName, splitToken
 from "../auth/throttle" import Throttle
 from "../auth/users" import grantOfSession
@@ -32,6 +33,7 @@ export class App {
     throttle: Throttle          // of the logins
     info: ServerInfo
     dashboard: Dashboard
+    alerts: *Alerts
 }
 
 impl App {

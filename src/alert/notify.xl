@@ -1,0 +1,165 @@
+// Sends a message to a channel: one POST over HTTP or HTTPS. A user of the dashboard chooses the address and the server calls out to
+// it, so addresses inside the network are refused unless the settings allow them, and nothing of an answer but its status is kept.
+from "std" import String, Vec, Option, Result, Url, parseUrl, format, assert
+from "std/net/addr" import IpAddr, parseIp, ipv4
+from "std/net/dns" import dnsResolve
+from "github.com/hasirciogluhq/xl-fiber/blocking" import blocking
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-fiber/net" import connectTcp, connectTls
+
+const SEND_MS = 10000
+const MAX_URL = 2000
+const MAX_LINE = 8192
+
+/// Why a message did not arrive. `again` says whether another attempt may do better.
+export struct Refusal {
+    why: String
+    again: bool
+}
+
+fn refusal(why: str, again: bool) -> Refusal { return Refusal { why: String(why), again: again } }
+
+/// The parts of an address a channel may have.
+export fn parseAddress(text: *String) -> Result<Url, String> {
+    local bad = String("url: must be an http or https address without a user name")
+    if text.length() > MAX_URL { return Result.Err(String("url: is too long")) }
+    for c in text.asStr() { if c <= b' ' || c >= 127 { return Result.Err(bad) } }
+    local parsed = parseUrl(text)
+    if parsed.isErr() { return Result.Err(bad) }
+    local url = parsed.unwrap()
+    // The parser drops a user name; here it is a mistake.
+    local at = text.find("://") as usize + 3
+    local s = text.asStr()
+    while at < s.len && s[at] != b'/' && s[at] != b'?' && s[at] != b'#' {
+        if s[at] == b'@' { return Result.Err(bad) }
+        at++
+    }
+    return Result.Ok(url)
+}
+
+/// An address as the API shows it: without path and query, which often hold the secret.
+export fn shownAddress(text: *String) -> String {
+    switch parseAddress(text) {
+        case Result.Ok(url) {
+            local out = url.origin()
+            out.append("/...")
+            return out
+        }
+        case Result.Err(e) { return String("...") }
+    }
+}
+
+/// Whether an address is one of the public internet.
+export fn isPublic(given: IpAddr) -> bool {
+    local ip = given.unmap()
+    if ip.isLoopback() || ip.isUnspecified() || ip.isLinkLocal() || ip.isMulticast() { return false }
+    local (a, b, c) = (ip.bytes[0], ip.bytes[1], ip.bytes[2])
+    if !ip.v6 {
+        local (w, x, y) = (ip.bytes[12], ip.bytes[13], ip.bytes[14])
+        if w == 0 || w == 10 || w >= 240 { return false }
+        if w == 100 && x >= 64 && x < 128 { return false }                  // shared, RFC 6598
+        if w == 172 && x >= 16 && x < 32 { return false }
+        if w == 192 && (x == 168 || x == 0 && y == 0) { return false }
+        if w == 198 && (x == 18 || x == 19) { return false }                // for benchmarks
+        return true
+    }
+    // Only global unicast, 2000::/3, and of that not what carries an IPv4 address inside (6to4 and Teredo).
+    if (a & 0xe0) != 0x20 { return false }
+    if a == 0x20 && b == 0x02 { return false }
+    if a == 0x20 && b == 0x01 && c == 0 && ip.bytes[3] == 0 { return false }
+    return true
+}
+
+/// The addresses of the host of `url`, all of which must be public unless `inside` is allowed.
+fn resolve(ctx: *FiberContext, url: *Url, inside: bool) -> Result<Vec<IpAddr>, Refusal> {
+    local all = Vec<IpAddr>()
+    local literal = parseIp(&url.host)
+    if literal.isSome() { all.push(literal.unwrap()) }
+    else {
+        local (out, host) = (&all, &url.host)
+        blocking(ctx, || { *out = dnsResolve(host) })
+    }
+    if all.isEmpty() { return Result.Err(refusal("the host name was not found", true)) }
+    if !inside {
+        for ip in all { if !isPublic(*ip) { return Result.Err(refusal("the address is inside the network; see --alert-allow-private", false)) } }
+    }
+    return Result.Ok(all)
+}
+
+/// The status of the answer to `head` and `body` over a connection that is open.
+fn exchange<S>(stream: *S, request: *String) -> Result<u32, Refusal> {
+    if stream.write(request).isErr() { return Result.Err(refusal("the connection was lost", true)) }
+    local line = stream.readLine(MAX_LINE)
+    if line.isErr() { return Result.Err(refusal("no answer came", true)) }
+    local got = line.unwrap()
+    if got.isNone() { return Result.Err(refusal("no answer came", true)) }
+    local text = got.unwrap()
+    local status: u32 = 0
+    if text.startsWith("HTTP/1.") && text.length() >= 12 {
+        for i in 9 as usize..12 {
+            local c = text.at(i)
+            if c < b'0' || c > b'9' { return Result.Err(refusal("the answer is not HTTP", false)) }
+            status = status * 10 + (c - b'0') as u32
+        }
+        return Result.Ok(status)
+    }
+    return Result.Err(refusal("the answer is not HTTP", false))
+}
+
+fn attempt(ctx: *FiberContext, url: *Url, request: *String, inside: bool) -> Result<u32, Refusal> {
+    local addresses = resolve(ctx, url, inside)?
+    if url.https {
+        // By name, for the certificate. A name that now answers with an address inside cannot show a certificate for this name, so
+        // nothing of the request reaches it.
+        local made = connectTls(ctx, url.host.clone(), url.port)
+        if made.isErr() { return Result.Err(refusal("cannot connect over TLS", true)) }
+        local stream = made.unwrap()
+        return exchange(&stream, request)
+    }
+    // Without TLS only the address that was checked: a second look-up could give another one.
+    for ip in addresses {
+        local made = connectTcp(ctx, ip.toString(), url.port)
+        if made.isErr() { continue }
+        local stream = made.unwrap()
+        return exchange(&stream, request)
+    }
+    return Result.Err(refusal("cannot connect", true))
+}
+
+/// One attempt to send `body`, which is JSON, to `address`. `Ok` when the other side answers 2xx.
+export fn post(ctx: *FiberContext, address: *String, body: *String, inside: bool) -> Result<bool, Refusal> {
+    local parsed = parseAddress(address)
+    if parsed.isErr() { return Result.Err(Refusal { why: parsed.unwrapErr(), again: false }) }
+    local url = parsed.unwrap()
+    local request = format("POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: izci\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        &url.target, &url.authority(), body.length())
+    request.append(body)
+    local answered: Result<u32, Refusal> = Result.Err(refusal("no answer came in time", true))
+    local out = &answered
+    local (target, text) = (&url, &request)
+    ctx.timeout(SEND_MS, || { *out = attempt(ctx, target, text, inside) })
+    local status = answered?
+    if status >= 200 && status < 300 { return Result.Ok(true) }
+    // What the other side says is wrong with the request stays wrong; 429 and its own failures may pass.
+    return Result.Err(Refusal { why: format("the other side answered {}", status as u64), again: status == 429 || status >= 500 })
+}
+
+#if test
+fn open(text: str) -> bool { return isPublic(parseIp(&String(text)).unwrap()) }
+
+@test fn addressesInsideAreNotPublic() {
+    assert!(open("93.184.216.34") && open("2606:4700::1111"))
+    assert!(!open("127.0.0.1") && !open("10.1.2.3") && !open("172.16.0.1") && !open("172.31.255.255") && open("172.32.0.1"))
+    assert!(!open("192.168.1.1") && !open("169.254.169.254") && !open("100.100.100.200") && !open("0.0.0.0") && !open("224.0.0.1"))
+    assert!(!open("::1") && !open("::") && !open("fe80::1") && !open("fd00::1") && !open("::ffff:127.0.0.1") && !open("::ffff:10.0.0.1"))
+    assert!(!open("64:ff9b::a9fe:a9fe") && !open("2002:7f00:1::") && !open("::127.0.0.1"))
+}
+
+@test fn whatAnAddressMayBe() {
+    assert!(parseAddress(&String("https://hooks.slack.com/services/T0/B0/secret")).isOk())
+    assert!(parseAddress(&String("ftp://a/")).isErr() && parseAddress(&String("http://u:p@a/")).isErr())
+    assert!(parseAddress(&String("http://a/\r\nX: 1")).isErr() && parseAddress(&String("nothing")).isErr())
+    assert!(shownAddress(&String("https://hooks.slack.com/services/T0/B0/secret")).equals("https://hooks.slack.com/..."))
+    assert!(shownAddress(&String("http://a:8080?token=x")).equals("http://a:8080/..."))
+}
+#endif

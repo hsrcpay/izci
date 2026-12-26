@@ -1,6 +1,7 @@
 // The HTTP API: which path goes to which handler. docs/api.md describes it.
 from "github.com/hasirciogluhq/xl-web" import Decompress, Next, Problem, Request, Response, Router, compress, problem, recover, secureHeaders, text
 from "std" import Result
+from "alerts" import deleteChannel, deleteRule, getChannels, getHistory, getRules, postChannel, postRule, putRule, testChannel
 from "app" import App, failures
 from "dashboard" import dashboardFile
 from "ingest" import postOtlpLogs, postOtlpMetrics, postOtlpTraces, postRecords
@@ -43,6 +44,15 @@ export fn addRoutes(router: *Router, app: *App, maxBody: usize) {
     router.post("/api/v1/users", move |req: *Request| postUser(app, req))
     router.patch("/api/v1/users/:name", move |req: *Request| patchUser(app, req))
     router.delete("/api/v1/users/:name", move |req: *Request| deleteUser(app, req))
+    router.get("/api/v1/alerts/rules", move |req: *Request| getRules(app, req))
+    router.post("/api/v1/alerts/rules", move |req: *Request| postRule(app, req))
+    router.put("/api/v1/alerts/rules/:id", move |req: *Request| putRule(app, req))
+    router.delete("/api/v1/alerts/rules/:id", move |req: *Request| deleteRule(app, req))
+    router.get("/api/v1/alerts/channels", move |req: *Request| getChannels(app, req))
+    router.post("/api/v1/alerts/channels", move |req: *Request| postChannel(app, req))
+    router.delete("/api/v1/alerts/channels/:id", move |req: *Request| deleteChannel(app, req))
+    router.post("/api/v1/alerts/channels/:id/test", move |req: *Request| testChannel(app, req))
+    router.get("/api/v1/alerts/history", move |req: *Request| getHistory(app, req))
     router.get("/api/v1/server", move |req: *Request| getServer(app, req))
     router.get("/", move |req: *Request| dashboardFile(&app.dashboard, req))
     router.get("/*path", move |req: *Request| dashboardFile(&app.dashboard, req))

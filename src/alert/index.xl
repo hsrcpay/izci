@@ -1,0 +1,494 @@
+// Alerts: checks every rule in turns, keeps where each one stands in the catalog, and sends a message when one starts or ends.
+//
+// Several servers on one bucket share the rules. For each turn one of them takes it, and a change of a standing is a version of the
+// catalog that only one can make; the one who made it sends the message. So a message goes out once, or not at all when the server
+// stops between the two.
+from "std" import String, Vec, Option, Result, Mutex, HashMap, JsonWriter, format, assert, mutexLock, mutexUnlock, sysClockNanos, toString
+from "github.com/hasirciogluhq/xl-column" import Value
+from "github.com/hasirciogluhq/xl-fiber/group" import TaskGroup
+from "github.com/hasirciogluhq/xl-fiber/multi" import Runtime
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "github.com/hasirciogluhq/xl-log" import Logger, error, field, info, warn
+from "../row/time" import SECOND, formatTime
+from "../row/writer" import putJson
+from "../store/index" import AlertChannel, AlertRule, AlertStatus, Incident, State, Store, StoreError, describe, randomName
+from "measure" import Measure, holds, measure
+from "notify" import Refusal, post
+from "step" import Outcome, Standing, differs, ended, normalStanding, started, step
+
+export { parseChannel, parseRule, MAX_CHANNELS, MAX_RULES } from "rule"
+export { parseAddress, shownAddress } from "notify"
+export { Standing } from "step"
+
+/// Incidents that are kept; the oldest ones that ended make room.
+const MAX_INCIDENTS = 500
+const ATTEMPTS = 3
+const BUSY = "too many queries are running"
+
+/// What the last check of a rule found, as far as this server made it.
+export class Live {
+    value: Option<f64>
+    checkedAt: i64          // 0: never
+    peak: Option<f64>       // while it fires: the furthest from the threshold
+}
+
+/// A message to send: what happened, and to whom.
+class Notice {
+    status: str             // "firing" or "resolved"
+    rule: String            // the parts of the rule a message names, as JSON
+    name: String
+    severity: String
+    channels: Vec<String>
+    incident: String        // id
+    startedAt: i64
+    at: i64
+    value: Option<f64>
+    threshold: f64
+    op: String
+}
+
+/// It must not move after `start`.
+export class Alerts {
+    store: *Store
+    log: *Logger
+    queryTimeoutMs: i64
+    intervalMs: i64             // 0: nothing is checked
+    inside: bool                // messages may go to addresses inside the network
+    lock: Mutex                 // of `live`
+    live: HashMap<String, Live>
+    thread: *Runtime
+
+    fn init(self, store: *Store, log: *Logger, queryTimeoutMs: i64, intervalMs: i64, inside: bool) {
+        self.store = store
+        self.log = log
+        self.queryTimeoutMs = queryTimeoutMs
+        self.intervalMs = intervalMs
+        self.inside = inside
+        self.live = HashMap<String, Live>()
+        self.thread = nil
+    }
+
+    fn start(self) {
+        if self.intervalMs <= 0 { return }
+        self.thread = new Runtime(1)
+        local me = self
+        self.thread.spawnOn(0, move |ctx: *FiberContext| { me.run(ctx) })
+    }
+
+    fn stop(self) {
+        if self.thread == nil { return }
+        self.thread.shutdown()
+        delete self.thread
+        self.thread = nil
+    }
+
+    fn run(self, ctx: *FiberContext) {
+        local every = self.intervalMs * 1000000
+        while !ctx.cancelled() {
+            local now = sysClockNanos()
+            ctx.sleepFor((every - now % every) / 1000000 + 1)         // to the start of the next turn
+            if ctx.cancelled() { return }
+            self.tick(ctx, (sysClockNanos() / every) as u64)
+        }
+    }
+
+    /// Checks every rule once, unless another server does this turn, and sends what follows from it.
+    fn tick(self, ctx: *FiberContext, turn: u64) {
+        local state = self.store.state()
+        if state.get().rules.isEmpty() && !self.store.objects.isShared() { return }
+        local looked = self.store.freshen(ctx)
+        if looked.isErr() {
+            // Without what the others stored a check would see too little.
+            error(self.log, "alerts cannot be checked", field("error", &describe(&looked.unwrapErr())))
+            return
+        }
+        state = self.store.state()
+        if state.get().rules.isEmpty() { return }
+        switch self.store.claim(ctx, "alerts", turn) {
+            case Result.Ok(mine) { if !mine { return } }
+            case Result.Err(e) {
+                error(self.log, "alerts cannot be checked", field("error", &describe(&e)))
+                return
+            }
+        }
+        local notices = Vec<Notice>()
+        for rule in state.get().rules {
+            if ctx.cancelled() { return }
+            if rule.enabled { self.check(ctx, rule, &notices) }
+        }
+        if notices.isEmpty() { return }
+        local (me, all) = (self, &notices)
+        local group = TaskGroup(ctx)
+        for i in 0..notices.length() { group.spawn(move || { me.deliver(ctx, all.get(i)) }) }
+        group.wait()
+    }
+
+    fn check(self, ctx: *FiberContext, rule: *AlertRule, notices: *Vec<Notice>) {
+        local now = sysClockNanos()
+        local result: Result<Measure, String> = Result.Err(String(BUSY))
+        local (out, of, store) = (&result, rule, self.store)
+        local deadline = now + self.queryTimeoutMs * 1000000
+        if !store.read(ctx, |on: *FiberContext| { *out = measure(on, store, of, now, deadline) }) { return }   // the next turn does it
+        local found = Outcome { holds: false, error: String() }
+        local value: Option<f64> = Option.None
+        switch result {
+            case Result.Ok(m) {
+                found.holds = holds(rule, &m)
+                value = m.value
+            }
+            case Result.Err(why) { found.error = why.clone() }
+        }
+        local before = standingOf(self.store.state().get(), &rule.id)
+        local after = step(&before, &found, rule.forSeconds * SECOND, now)
+        local peak = self.remember(rule, value, &after, now)
+        if !differs(&before, &after) { return }
+
+        local incident = randomName()
+        local made = String()
+        local (was, is, of2, id, done) = (&before, &after, rule, &incident, &made)
+        local changed = self.store.change(ctx, |next: *State| apply(next, of2, was, is, value, peak, id, done, now))
+        switch changed {
+            case Result.Err(e) { error(self.log, "the state of an alert cannot be stored", field("rule", &rule.name), field("error", &describe(&e))) }
+            case Result.Ok(stored) {
+                if !stored { return }               // the rule changed, or another server was first
+                info(self.log, "alert", field("rule", &rule.name), field("state", &after.state))
+                if started(&before, &after) || ended(&before, &after) {
+                    if made.length() == 0 { return }
+                    local n = noticeOf(rule, started(&before, &after) ? "firing" : "resolved", now, value)
+                    n.incident = made.clone()
+                    n.startedAt = started(&before, &after) ? now : before.since
+                    notices.push(n)
+                }
+            }
+        }
+    }
+
+    /// Keeps what a check found, and gives the peak of the rule while it fires.
+    fn remember(self, rule: *AlertRule, value: Option<f64>, after: *Standing, now: i64) -> Option<f64> {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        local peak: Option<f64> = Option.None
+        switch self.live.get(rule.id.clone()) {
+            case Option.Some(l) { peak = l.peak }
+            case Option.None { }
+        }
+        local kept = peak
+        if after.state.equals("firing") { peak = further(&rule.op, peak, value) } else { peak = Option.None }
+        local l = Live()
+        l.value = value
+        l.checkedAt = now
+        l.peak = peak
+        self.live.put(rule.id.clone(), l)
+        return after.state.equals("firing") ? peak : kept
+    }
+
+    fn liveOf(self, id: *String) -> Live {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        local out = Live()
+        out.value = Option.None
+        out.peak = Option.None
+        switch self.live.get(id.clone()) {
+            case Option.Some(l) {
+                out.value = l.value
+                out.checkedAt = l.checkedAt
+                out.peak = l.peak
+            }
+            case Option.None { }
+        }
+        return out
+    }
+
+    /// Forgets what was found for a rule that changed or is gone.
+    fn forget(self, id: *String) {
+        mutexLock(&self.lock)
+        defer mutexUnlock(&self.lock)
+        local gone = self.live.remove(id.clone())
+    }
+
+    /// Sends a notice to each of its channels, and notes on the incident when one did not get it.
+    fn deliver(self, ctx: *FiberContext, n: *Notice) {
+        local state = self.store.state()
+        local failed = String()
+        for id in n.channels {
+            for c in state.get().channels {
+                if !c.id.equals(id) { continue }
+                local body = bodyOf(c, n)
+                local sent = self.send(ctx, c, &body)
+                if sent.isErr() {
+                    local why = sent.unwrapErr()
+                    warn(self.log, "a notification was not delivered", field("channel", &c.name), field("rule", &n.name), field("error", &why))
+                    if failed.length() > 0 { failed.append("; ") }
+                    failed.append(format("{}: {}", &c.name, &why))
+                }
+            }
+        }
+        if failed.length() == 0 { return }
+        local (id, text) = (&n.incident, &failed)
+        local noted = self.store.change(ctx, |next: *State| -> bool {
+            for i in next.incidents {
+                if i.id.equals(id) {
+                    i.notifyError = text.clone()
+                    return true
+                }
+            }
+            return false
+        })
+        if noted.isErr() { error(self.log, "a failed notification cannot be noted", field("error", &describe(&noted.unwrapErr()))) }
+    }
+
+    /// Up to three attempts, unless the answer says that another one is of no use.
+    fn send(self, ctx: *FiberContext, c: *AlertChannel, body: *String) -> Result<bool, String> {
+        local why = String()
+        for attempt in 0..ATTEMPTS {
+            if attempt > 0 { ctx.sleepFor(attempt as i64 * 2000) }
+            switch post(ctx, &c.url, body, self.inside) {
+                case Result.Ok(done) { return Result.Ok(true) }
+                case Result.Err(refused) {
+                    why = refused.why.clone()
+                    if !refused.again || ctx.cancelled() { break }
+                }
+            }
+        }
+        return Result.Err(why)
+    }
+
+    /// One message that says it is a test, with one attempt.
+    fn test(self, ctx: *FiberContext, c: *AlertChannel) -> Result<bool, String> {
+        local w = JsonWriter()
+        w.beginObject()
+        if c.kind.equals("slack") {
+            w.key("text")
+            w.valueString("[TEST] This channel receives the alerts.")
+        } else {
+            w.key("status")
+            w.valueString("test")
+            w.key("at")
+            w.valueString(formatTime(sysClockNanos()).asStr())
+        }
+        w.endObject()
+        switch post(ctx, &c.url, &w.out, self.inside) {
+            case Result.Ok(done) { return Result.Ok(true) }
+            case Result.Err(refused) { return Result.Err(refused.why.clone()) }
+        }
+    }
+}
+
+/// The one of the two values that is further on the side of the threshold that the rule watches.
+fn further(op: *String, a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    switch a {
+        case Option.None { return b }
+        case Option.Some(x) {
+            switch b {
+                case Option.None { return a }
+                case Option.Some(y) { return (op.equals("below") ? y < x : y > x) ? b : a }
+            }
+        }
+    }
+}
+
+export fn standingOf(state: *State, rule: *String) -> Standing {
+    for s in state.statuses {
+        if s.rule.equals(rule) { return Standing { state: s.state.clone(), since: s.since, error: s.error.clone() } }
+    }
+    return normalStanding()
+}
+
+/// Ends the open incidents of a rule and forgets where it stands, for a rule that changes.
+export fn reset(state: *State, rule: *String, now: i64) {
+    state.statuses.retain(|s: *AlertStatus| !s.rule.equals(rule))
+    for i in state.incidents {
+        if i.endedAt == 0 && i.rule.equals(rule) { i.endedAt = now }
+    }
+}
+
+/// Writes a new standing into the catalog; false when the rule or its standing is not what the check started from.
+fn apply(next: *State, rule: *AlertRule, before: *Standing, after: *Standing, value: Option<f64>, peak: Option<f64>, id: *String, made: *String,
+    now: i64) -> bool {
+    local there = false
+    for r in next.rules { if r.id.equals(&rule.id) && r.revision == rule.revision && r.enabled { there = true } }
+    if !there { return false }
+    local current = standingOf(next, &rule.id)
+    if !current.state.equals(&before.state) || current.since != before.since { return false }
+    made.clear()
+
+    next.statuses.retain(|s: *AlertStatus| !s.rule.equals(&rule.id))
+    if !after.state.equals("normal") {
+        local s = AlertStatus()
+        s.rule = rule.id.clone()
+        s.state = after.state.clone()
+        s.since = after.since
+        s.error = after.error.clone()
+        next.statuses.push(s)
+    }
+    if started(before, after) {
+        local i = Incident()
+        i.id = id.clone()
+        i.rule = rule.id.clone()
+        i.name = rule.name.clone()
+        i.severity = rule.severity.clone()
+        i.startedAt = now
+        i.endedAt = 0
+        i.value = value.unwrapOr(0.0)
+        i.peak = i.value
+        i.notifyError = String()
+        next.incidents.push(i)
+        made.append(id)
+        local at: usize = 0
+        while next.incidents.length() > MAX_INCIDENTS && at < next.incidents.length() {
+            if next.incidents.get(at).endedAt > 0 { next.incidents.remove(at) } else { at++ }
+        }
+    }
+    if ended(before, after) {
+        for i in next.incidents {
+            if i.endedAt == 0 && i.rule.equals(&rule.id) {
+                i.endedAt = now
+                i.peak = further(&rule.op, Option.Some(i.peak), peak).unwrapOr(i.peak)
+                made.clear()
+                made.append(&i.id)
+            }
+        }
+    }
+    return true
+}
+
+fn noticeOf(rule: *AlertRule, status: str, now: i64, value: Option<f64>) -> Notice {
+    local n = Notice()
+    n.status = status
+    local w = JsonWriter()
+    w.beginObject()
+    w.key("id")
+    w.valueString(rule.id.asStr())
+    w.key("name")
+    w.valueString(rule.name.asStr())
+    w.key("severity")
+    w.valueString(rule.severity.asStr())
+    w.key("source")
+    w.valueString(rule.source.asStr())
+    w.key("stream")
+    w.valueString(rule.stream.asStr())
+    w.key("measure")
+    w.valueString(rule.measure.asStr())
+    if rule.metric.length() > 0 {
+        w.key("metric")
+        w.valueString(rule.metric.asStr())
+    }
+    w.key("op")
+    w.valueString(rule.op.asStr())
+    w.key("threshold")
+    putJson(&w, &Value.Float(rule.threshold))
+    w.key("windowSeconds")
+    w.valueInt(rule.windowSeconds)
+    w.endObject()
+    n.rule = w.out.clone()
+    n.name = rule.name.clone()
+    n.severity = rule.severity.clone()
+    n.channels = rule.channels.clone()
+    n.at = now
+    n.value = value
+    n.threshold = rule.threshold
+    n.op = rule.op.clone()
+    return n
+}
+
+/// The body of the message about `n` for a channel.
+fn bodyOf(c: *AlertChannel, n: *Notice) -> String {
+    local w = JsonWriter()
+    w.beginObject()
+    if c.kind.equals("slack") {
+        w.key("text")
+        w.valueString(slackText(n).asStr())
+    } else {
+        w.key("status")
+        w.valueString(n.status)
+        w.sep()
+        w.out.append("\"rule\":")
+        w.out.append(&n.rule)
+        w.key("value")
+        switch n.value {
+            case Option.Some(x) { putJson(&w, &Value.Float(x)) }
+            case Option.None { w.valueNull() }
+        }
+        w.key("incident")
+        w.valueString(n.incident.asStr())
+        w.key("startedAt")
+        w.valueString(formatTime(n.startedAt).asStr())
+        w.key("at")
+        w.valueString(formatTime(n.at).asStr())
+    }
+    w.endObject()
+    return w.out.clone()
+}
+
+/// Slack reads `&`, `<` and `>` as markup.
+fn slackText(n: *Notice) -> String {
+    local name = n.name.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+    local out = format("[{}] {} ({})", n.status.len == 6 ? "FIRING" : "RESOLVED", &name, &n.severity)
+    if n.op.equals("no_data") { out.append(n.status.len == 6 ? "\nNo data arrives." : "\nData arrives again.") }
+    else {
+        local value = String("nothing to measure")
+        switch n.value { case Option.Some(x) { value = toString(x) } case Option.None { } }
+        out.append(format("\nValue: {} (fires {} {})", &value, &n.op, &toString(n.threshold)))
+    }
+    return out
+}
+
+#if test
+from "std" import Arc
+from "../store/index" import emptyState
+
+fn aRule() -> AlertRule {
+    local r = AlertRule()
+    r.id = String("r1")
+    r.name = String("a <b>")
+    r.severity = String("warning")
+    r.op = String("above")
+    r.threshold = 10.0
+    r.enabled = true
+    r.revision = 1
+    return r
+}
+
+@test fn onlyOneOfTwoChecksChangesAStanding() {
+    local state = emptyState()
+    local rule = aRule()
+    state.rules.push(aRule())
+    local before = normalStanding()
+    local after = step(&before, &Outcome { holds: true, error: String() }, 0, 100)
+    local made = String()
+    assert!(apply(&state, &rule, &before, &after, Option.Some(12.0), Option.Some(12.0), &String("i1"), &made, 100))
+    assert!(made.equals("i1") && state.incidents.length() == 1 && state.statuses.length() == 1)
+    // The second one started from the same standing.
+    assert!(!apply(&state, &rule, &before, &after, Option.Some(12.0), Option.Some(12.0), &String("i2"), &made, 100))
+    assert!(state.incidents.length() == 1)
+
+    local firing = standingOf(&state, &rule.id)
+    local over = step(&firing, &Outcome { holds: false, error: String() }, 0, 200)
+    assert!(apply(&state, &rule, &firing, &over, Option.Some(1.0), Option.Some(40.0), &String("i3"), &made, 200))
+    assert!(made.equals("i1") && state.incidents.get(0).endedAt == 200 && state.incidents.get(0).peak == 40.0)
+}
+
+@test fn aChangedRuleStartsAgain() {
+    local state = emptyState()
+    state.rules.push(aRule())
+    local rule = aRule()
+    local before = normalStanding()
+    local after = step(&before, &Outcome { holds: true, error: String() }, 0, 100)
+    local made = String()
+    rule.revision = 2
+    assert!(!apply(&state, &rule, &before, &after, Option.None, Option.None, &String("i"), &made, 100))
+    rule.revision = 1
+    assert!(apply(&state, &rule, &before, &after, Option.None, Option.None, &String("i"), &made, 100))
+    reset(&state, &rule.id, 150)
+    assert!(state.statuses.isEmpty() && state.incidents.get(0).endedAt == 150)
+}
+
+@test fn whatAMessageSays() {
+    local rule = aRule()
+    local n = noticeOf(&rule, "firing", 100, Option.Some(12.0))
+    assert!(slackText(&n).startsWith("[FIRING] a &lt;b&gt; (warning)\nValue: 12"))
+    local c = AlertChannel()
+    c.kind = String("webhook")
+    assert!(bodyOf(&c, &n).contains("\"status\":\"firing\"") && bodyOf(&c, &n).contains("\"threshold\":10"))
+}
+#endif

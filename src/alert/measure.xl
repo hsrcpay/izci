@@ -1,0 +1,160 @@
+// One check of a rule: the number of its window, from the same queries that the API runs.
+from "std" import String, Vec, Option, Result, JsonWriter, format, assert, toF64
+from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
+from "../json" import RawJson, decode, jsonable
+from "../query/index" import answer, parseQuery
+from "../query/metrics" import metricValues, parseMetricQuery
+from "../query/traces" import TraceNumbers, parseTraceQuery, traceNumbers
+from "../row/time" import SECOND
+from "../store/index" import AlertRule, Store, StoreError, describe
+
+/// What a window holds.
+export struct Measure {
+    value: Option<f64>          // none when there is nothing to measure, such as an average of no rows
+    rows: bool                  // whether there was any data at all
+}
+
+@jsonable
+class LogGroup {
+    count: u64
+    values: RawJson
+}
+
+@jsonable
+class LogAnswer {
+    @optional groups: Vec<LogGroup>
+    partial: bool
+}
+
+@jsonable
+class Dot { value: RawJson }
+
+@jsonable
+class Line { @optional points: Vec<Dot> }
+
+@jsonable
+class MetricAnswer {
+    @optional series: Vec<Line>
+    partial: bool
+}
+
+/// The texts that a failed check says. They are few, so that a rule does not change with every attempt.
+const UNREADABLE = "the store could not be read"
+const INCOMPLETE = "the data could not be read completely within the time of a query"
+
+/// Whether the condition of the rule holds for `m`.
+export fn holds(rule: *AlertRule, m: *Measure) -> bool {
+    if rule.op.equals("no_data") { return !m.rows }
+    switch m.value {
+        case Option.Some(x) { return rule.op.equals("above") ? x > rule.threshold : x < rule.threshold }
+        case Option.None { return false }
+    }
+}
+
+/// The body of a query of the window that ends at `now`, open for more members.
+fn window(rule: *AlertRule, now: i64) -> JsonWriter {
+    local w = JsonWriter()
+    w.beginObject()
+    w.key("stream")
+    w.valueString(rule.stream.asStr())
+    w.key("from")
+    w.valueInt(now - rule.windowSeconds * SECOND)
+    w.key("to")
+    w.valueInt(now + 1)
+    w.sep()
+    w.out.append("\"filters\":")
+    w.out.append(&rule.filters)
+    return w
+}
+
+/// Measures the window of the rule that ends at `now`, or says why it cannot be done. Inside `Store.read`.
+export fn measure(ctx: *FiberContext, store: *Store, rule: *AlertRule, now: i64, deadline: i64) -> Result<Measure, String> {
+    if rule.source.equals("logs") { return logs(ctx, store, rule, now, deadline) }
+    if rule.source.equals("traces") { return traces(ctx, store, rule, now, deadline) }
+    return metrics(ctx, store, rule, now, deadline)
+}
+
+fn logs(ctx: *FiberContext, store: *Store, rule: *AlertRule, now: i64, deadline: i64) -> Result<Measure, String> {
+    local w = window(rule, now)
+    w.key("aggregates")
+    w.beginArray()
+    w.beginObject()
+    w.key("fn")
+    w.valueString(rule.measure.asStr())
+    w.key("field")
+    w.valueString(rule.field.asStr())
+    w.endObject()
+    w.endArray()
+    w.endObject()
+    local q = parseQuery(&w.out)
+    if q.isErr() { return Result.Err(q.unwrapErr()) }
+    local query = q.unwrap()
+    local answered = answer(ctx, store, &query, deadline)
+    if answered.isErr() { return Result.Err(String(UNREADABLE)) }
+    local got = decode<LogAnswer>(answered.unwrap().asStr())?
+    if got.partial { return Result.Err(String(INCOMPLETE)) }
+    local counted = rule.measure.equals("count")
+    if got.groups.isEmpty() {
+        return Result.Ok(Measure { value: counted ? Option.Some(0.0) : Option.None, rows: false })
+    }
+    local g = got.groups.get(0)
+    local x: f64 = 0.0
+    local text = g.values.text.slice(1, g.values.text.length() - 2)        // of `[x]`
+    local value: Option<f64> = toF64(&text, &x) ? Option.Some(x) : Option.None
+    return Result.Ok(Measure { value: value, rows: g.count > 0 })
+}
+
+/// The value of a share of sorted numbers, by the nearest rank.
+fn percentile(n: *TraceNumbers, percent: usize) -> f64 { return *n.durationsMs.get((n.count * percent + 99) / 100 - 1) }
+
+fn traces(ctx: *FiberContext, store: *Store, rule: *AlertRule, now: i64, deadline: i64) -> Result<Measure, String> {
+    local w = window(rule, now)
+    w.endObject()
+    local q = parseTraceQuery(&w.out)
+    if q.isErr() { return Result.Err(q.unwrapErr()) }
+    local query = q.unwrap()
+    local found = traceNumbers(ctx, store, &query, deadline)
+    if found.isErr() { return Result.Err(String(UNREADABLE)) }
+    local n = found.unwrap()
+    if n.partial { return Result.Err(String(INCOMPLETE)) }
+    local value: Option<f64> = Option.None
+    if rule.measure.equals("count") { value = Option.Some(n.count as f64) }
+    else if rule.measure.equals("error_count") { value = Option.Some(n.errors as f64) }
+    else if n.count > 0 {
+        if rule.measure.equals("error_rate") { value = Option.Some(n.errors as f64 * 100.0 / n.count as f64) }
+        else if rule.measure.equals("p50") { value = Option.Some(percentile(&n, 50)) }
+        else if rule.measure.equals("p95") { value = Option.Some(percentile(&n, 95)) }
+        else { value = Option.Some(percentile(&n, 99)) }
+    }
+    return Result.Ok(Measure { value: value, rows: n.count > 0 })
+}
+
+fn metrics(ctx: *FiberContext, store: *Store, rule: *AlertRule, now: i64, deadline: i64) -> Result<Measure, String> {
+    local w = window(rule, now)
+    w.key("metric")
+    w.valueString(rule.metric.asStr())
+    if rule.measure.length() > 0 {
+        w.key("agg")
+        w.valueString(rule.measure.asStr())
+    }
+    w.endObject()
+    local q = parseMetricQuery(&w.out, "metrics")
+    if q.isErr() { return Result.Err(q.unwrapErr()) }
+    local query = q.unwrap()
+    query.whole = true
+    query.interval = rule.windowSeconds * SECOND        // what a rate is divided by
+    local answered = metricValues(ctx, store, &query, deadline)
+    if answered.isErr() { return Result.Err(String(UNREADABLE)) }
+    local body = answered.unwrap()
+    if body.isErr() { return Result.Err(body.unwrapErr()) }
+    local got = decode<MetricAnswer>(body.unwrap().asStr())?
+    if got.partial { return Result.Err(String(INCOMPLETE)) }
+    local value: Option<f64> = Option.None
+    local rows = false
+    if !got.series.isEmpty() && !got.series.get(0).points.isEmpty() {
+        rows = true
+        local x: f64 = 0.0
+        if toF64(&got.series.get(0).points.get(0).value.text, &x) { value = Option.Some(x) }
+    }
+    return Result.Ok(Measure { value: value, rows: rows })
+}

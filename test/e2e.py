@@ -11,6 +11,7 @@ import base64
 import datetime
 import gzip
 import http.client
+import http.server
 import json
 import os
 import signal
@@ -403,12 +404,160 @@ def tail(server):
         check([r["message"] for r in rows] == ["yes"], f"the tail: {rows}")
 
 
+class Receiver:
+    """A local stand-in for a webhook or Slack: keeps what is posted to it. A path that starts with /refuse is answered with 400."""
+
+    def __init__(self):
+        got = self.got = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                got.append((self.path, json.loads(body)))
+                self.send_response(400 if self.path.startswith("/refuse") else 200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def on(self, path):
+        return [body for p, body in list(self.got) if p == path]
+
+
+def wait_for(found, what, seconds=30):
+    end = time.time() + seconds
+    while time.time() < end:
+        got = found()
+        if got:
+            return got
+        time.sleep(0.1)
+    raise SystemExit(f"FAILED: waited for {what}")
+
+
+def made(server, path, body, status=201):
+    got, data = server.call("POST", path, body)
+    check(got == status, f"{path} {body}: {got} {data}")
+    return json.loads(data)
+
+
+def listed(server, path):
+    status, data = server.call("GET", path)
+    check(status == 200, f"{path}: {status} {data}")
+    return json.loads(data)
+
+
+def alerts(program, args, env):
+    receiver = Receiver()
+    env = {**env, "IZCI_ALERT_INTERVAL": "1s"}
+    server = Server(program, args, env).wait()
+    hook = made(server, "/api/v1/alerts/channels", {"name": "hook", "kind": "webhook", "url": receiver.url + "/hook/secret-token"})
+    check(hook["url"] == receiver.url + "/...", f"the address is a secret: {hook}")
+    status, data = server.call("POST", f"/api/v1/alerts/channels/{hook['id']}/test")
+    check(status == 502 and b"inside the network" in data and not receiver.got, f"an address inside: {status} {data}")
+    check(server.call("POST", "/api/v1/alerts/channels", {"name": "x", "kind": "webhook", "url": "file:///etc/passwd"})[0] == 422, "a bad address")
+    server.stop()
+
+    env["IZCI_ALERT_ALLOW_PRIVATE"] = "1"
+    server = Server(program, args, env).wait()
+    check(server.call("POST", f"/api/v1/alerts/channels/{hook['id']}/test")[0] == 204 and receiver.on("/hook/secret-token")[0]["status"] == "test", "a test message")
+    slack = made(server, "/api/v1/alerts/channels", {"name": "slack", "kind": "slack", "url": receiver.url + "/slack"})
+    bad = made(server, "/api/v1/alerts/channels", {"name": "bad", "kind": "webhook", "url": receiver.url + "/refuse"})
+    check("secret-token" not in server.call("GET", "/api/v1/alerts/channels")[1].decode(), "the list of channels")
+
+    def rule(name, **members):
+        return made(server, "/api/v1/alerts/rules", {"name": name, "source": "logs", "stream": "beat", "op": "above", "threshold": 0,
+                                                    "windowSeconds": 60, **members})
+
+    check(server.call("POST", "/api/v1/alerts/rules", {"name": "x", "source": "logs", "op": "above", "threshold": 1, "windowSeconds": 60,
+                                                       "channels": ["none"]})[0] == 422, "a channel that is not there")
+    quiet = rule("quiet <&>", op="below", threshold=1, severity="critical", channels=[hook["id"], slack["id"], bad["id"]])
+    slow = rule("waits", op="below", threshold=1, forSeconds=3600)
+
+    def of(which):
+        return next(r for r in listed(server, "/api/v1/alerts/rules")["rules"] if r["id"] == which["id"])
+
+    def messages(path, status):
+        return [b for b in receiver.on(path) if b.get("status") == status]
+
+    first = wait_for(lambda: messages("/hook/secret-token", "firing"), "the alert to fire")[0]
+    check((first["rule"]["name"], first["value"], first["rule"]["op"]) == ("quiet <&>", 0, "below"), f"a message: {first}")
+    wait_for(lambda: receiver.on("/slack"), "Slack")
+    check(receiver.on("/slack")[0]["text"].startswith("[FIRING] quiet &lt;&amp;&gt; (critical)"), f"Slack: {receiver.on('/slack')}")
+    wait_for(lambda: listed(server, "/api/v1/alerts/history")["incidents"][0]["notifyError"], "the note of a refused message")
+    open_one = listed(server, "/api/v1/alerts/history")["incidents"][0]
+    check(open_one["endedAt"] == "" and open_one["notifyError"] == "bad: the other side answered 400", f"the history: {open_one}")
+    check(len(receiver.on("/refuse")) == 1, "a refusal is not tried again")
+    check(of(quiet)["state"] == "firing" and of(slow)["state"] == "pending" and of(quiet)["value"] == 0, "the states")
+    time.sleep(2.5)
+    check(len(messages("/hook/secret-token", "firing")) == 1, "one message for one alert")
+
+    server.kill()                       # where the alerts stand must outlive the server
+    server = Server(program, args, env).wait()
+    time.sleep(2.5)
+    check(of(quiet)["state"] == "firing" and len(messages("/hook/secret-token", "firing")) == 1, "no second message after a restart")
+
+    server.send([{"timestamp": stamp(0), "level": "error", "message": "beat", "ms": 40}], "beat")
+    over = wait_for(lambda: messages("/hook/secret-token", "resolved"), "the alert to end")[0]
+    check(over["value"] == 1 and over["incident"] == first["incident"], f"the end: {over}")
+    wait_for(lambda: listed(server, "/api/v1/alerts/history")["incidents"][0]["endedAt"], "the end in the history")
+    check(of(quiet)["state"] == "resolved" and of(slow)["state"] == "normal", "after the end")
+
+    average = rule("average", measure="avg", field="ms", threshold=30, filters=[{"field": "level", "op": "eq", "value": "error"}])
+    silent = rule("silent", stream="nothing", op="no_data")
+    start = time.time_ns() - 5_000_000_000
+    server.call("POST", "/v1/traces", spans("d" * 32, start, "api", [("5" * 16, "", "GET /x", 0, 700, True)]), headers={"X-P-Stream": "t"})
+    failing = rule("failing", source="traces", stream="t", measure="error_rate", threshold=50)
+    slowest = rule("slow traces", source="traces", stream="t", measure="p95", threshold=500)
+    server.call("POST", "/v1/metrics", {"resourceMetrics": [{"scopeMetrics": [{"metrics": [{"name": "queue", "gauge": {"dataPoints": [
+        {"timeUnixNano": str(time.time_ns()), "asInt": "9"}]}}]}]}]}, headers={"X-P-Stream": "m"})
+    deep = rule("queue", source="metrics", stream="m", metric="queue", measure="max", threshold=5)
+    for r, value in ((average, 40), (failing, 100), (slowest, 700), (deep, 9), (silent, 0)):
+        wait_for(lambda: of(r)["state"] == "firing", f"{r['name']} to fire")
+        check(of(r).get("value") == value, f"{r['name']}: {of(r)}")
+    wrong = rule("wrong", source="metrics", stream="m", metric="queue", measure="rate")
+    wait_for(lambda: of(wrong)["state"] == "error", "a check that fails")
+    check("is a gauge" in of(wrong)["error"], f"why: {of(wrong)}")
+
+    status, data = server.call("PUT", "/api/v1/alerts/rules/" + average["id"], {**average, "enabled": False})
+    check(status == 200 and json.loads(data)["state"] == "paused", f"pausing: {status} {data}")
+    check(all(i["endedAt"] for i in listed(server, "/api/v1/alerts/history")["incidents"] if i["rule"] == average["id"]), "a paused rule fires no more")
+    check(server.call("DELETE", "/api/v1/alerts/rules/" + quiet["id"])[0] == 204, "removing a rule")
+    check(quiet["id"] not in server.call("GET", "/api/v1/alerts/history")[1].decode(), "its history goes with it")
+    check(server.call("DELETE", "/api/v1/alerts/channels/" + hook["id"])[0] == 204, "removing a channel")
+    check(server.call("PUT", "/api/v1/alerts/rules/none", average)[0] == 404, "no such rule")
+    server.stop()
+
+
+def alerts_of_two(program, args, env):
+    """Two servers on one bucket check the same rules: each alert is told once, also for rows that only one of them took in."""
+    receiver = Receiver()
+    env = {**env, "IZCI_ALERT_INTERVAL": "1s", "IZCI_ALERT_ALLOW_PRIVATE": "1"}
+    first, second = Server(program, args, env).wait(), Server(program, args, env).wait()
+    hook = made(first, "/api/v1/alerts/channels", {"name": "hook", "kind": "webhook", "url": receiver.url + "/hook"})
+    time.sleep(1)
+    first.send([{"timestamp": stamp(0), "message": "from the first"}], "pair")
+    status, data = first.call("POST", "/api/v1/alerts/rules", {"name": "pair", "source": "logs", "stream": "pair", "op": "above",
+                                                              "threshold": 0, "windowSeconds": 120, "channels": [hook["id"]]})
+    check(status == 201, f"a rule: {status} {data}")
+    wait_for(lambda: receiver.on("/hook"), "the alert")
+    time.sleep(6)
+    check(len(receiver.on("/hook")) == 1, f"one message of two servers: {receiver.got}")
+    first.stop()
+    second.stop()
+
+
 def main():
     program, storage = sys.argv[1], sys.argv[2]
     started = time.time()
     if storage == "disk":
         with tempfile.TemporaryDirectory() as root:
             api(program, ["--data-dir", root + "/api"], {})
+            alerts(program, ["--data-dir", root + "/alerts"], {})
             one_directory(program, ["--data-dir", root + "/api"], {})
             n = survives_kills(program, ["--data-dir", root + "/kill"], {})
     else:
@@ -418,6 +567,8 @@ def main():
                "IZCI_S3_SECRET_KEY": "s", "IZCI_S3_PATH_STYLE": "1", "IZCI_FLUSH_INTERVAL": "100ms"}
         run = str(time.time_ns())
         api(program, ["--s3-prefix", run + "/api"], env)
+        alerts(program, ["--s3-prefix", run + "/alerts"], env)
+        alerts_of_two(program, ["--s3-prefix", run + "/pair"], env)
         two_servers(program, ["--s3-prefix", run + "/api"], env)
         n = survives_kills(program, ["--s3-prefix", run + "/kill"], env)
     print(f"{storage}: all good in {time.time() - started:.1f} s; {n} acknowledged records survived three kills")

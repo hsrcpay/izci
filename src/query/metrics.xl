@@ -43,6 +43,7 @@ export class MetricQuery {
     scan: Query                 // the rows to read: those of the metric, from a margin before `first` on
     groupBy: Vec<String>
     interval: i64
+    whole: bool                 // one value for the whole range, not one for each aligned interval
     agg: Agg
     limit: usize                // of groups
 }
@@ -574,7 +575,7 @@ fn addLevel(g: *Group, s: *Series, q: *MetricQuery, agg: Agg) {
         local x: f64 = 0.0
         switch p.value { case Option.Some(v) { x = v } case Option.None { continue } }
         if x != x { continue }
-        local bucket = bucketOf(p.time, q.interval)
+        local bucket = bucketFor(q, p.time)
         if agg == Agg.Sum {
             if open && latest.bucket != bucket { cellOf(g, latest.bucket).total += latest.value }
             latest = Latest { bucket: bucket, value: x }
@@ -592,6 +593,8 @@ fn addLevel(g: *Group, s: *Series, q: *MetricQuery, agg: Agg) {
     if open { cellOf(g, latest.bucket).total += latest.value }
 }
 
+fn bucketFor(q: *MetricQuery, time: i64) -> i64 { return q.whole ? q.first : bucketOf(time, q.interval) }
+
 /// Whether a cumulative point counts from another start than the one before it.
 fn restarted(now: *Point, before: *Point) -> bool { return now.start != 0 && before.start != 0 && now.start != before.start }
 
@@ -604,7 +607,7 @@ fn addGrowth(g: *Group, s: *Series, q: *MetricQuery, agg: Agg, kind: Kind) {
         if !s.delta && i > 0 && !restarted(p, s.points.get(i - 1)) { before = s.points.get(i - 1) }
         // The first point of a cumulative series: all it holds is new when it started counting just now.
         if !s.delta && i == 0 && (p.start == 0 || p.start < q.first - MARGIN) { continue }
-        local bucket = bucketOf(p.time, q.interval)
+        local bucket = bucketFor(q, p.time)
 
         if kind == Kind.Counter {
             local x: f64 = 0.0
