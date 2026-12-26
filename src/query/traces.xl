@@ -103,7 +103,7 @@ export fn parseTraceQuery(text: *String) -> Result<TraceQuery, String> {
     return Result.Ok(q)
 }
 
-fn encodeFilters(filters: *Vec<FilterBody>) -> String {
+export fn encodeFilters(filters: *Vec<FilterBody>) -> String {
     if filters.isEmpty() { return String() }
     local w = JsonWriter()
     w.beginArray()
@@ -328,9 +328,11 @@ fn passes(q: *TraceQuery, s: *Summary) -> bool {
     return true
 }
 
-/// Runs a query for traces inside `Store.read` and gives the body of the answer.
-export fn listTraces(ctx: *FiberContext, store: *Store, q: *TraceQuery, deadline: i64) -> Result<String, StoreError> {
-    local started = sysClockNanos()
+/// What a scan for traces went through.
+struct Gathered { partial: bool, rows: u64, bytes: u64 }
+
+/// Puts what the spans of the range say about their traces into `traces`.
+fn gather(ctx: *FiberContext, store: *Store, q: *TraceQuery, deadline: i64, traces: *Summaries) -> Result<Gathered, StoreError> {
     local scan = Query()
     scan.stream = q.stream.clone()
     scan.first = q.first > MARGIN ? q.first - MARGIN : 0
@@ -351,11 +353,42 @@ export fn listTraces(ctx: *FiberContext, store: *Store, q: *TraceQuery, deadline
         scan.filters.clear()
         only = &matched
     }
-    local traces = Summaries()
-    local spans = SpanSink(&traces, only)
+    local spans = SpanSink(traces, only)
     local second: Sink = spans
     local stats = scanInto(ctx, store, &scan, second, deadline)?
-    partial = partial || stats.partial || traces.overflow
+    return Result.Ok(Gathered { partial: partial || stats.partial || traces.overflow, rows: rows + stats.rows, bytes: bytes + stats.bytes })
+}
+
+/// The numbers of the traces that start in the range, for whoever watches them.
+export class TraceNumbers {
+    count: usize
+    errors: usize               // those with a span that failed
+    durationsMs: Vec<f64>       // of each, shortest first
+    partial: bool
+}
+
+/// Inside `Store.read`.
+export fn traceNumbers(ctx: *FiberContext, store: *Store, q: *TraceQuery, deadline: i64) -> Result<TraceNumbers, StoreError> {
+    local traces = Summaries()
+    local found = gather(ctx, store, q, deadline, &traces)?
+    local out = TraceNumbers()
+    out.durationsMs = Vec<f64>()
+    out.partial = found.partial
+    for s in traces.all {
+        if !passes(q, s) { continue }
+        out.count++
+        if s.errors > 0 { out.errors++ }
+        out.durationsMs.push(s.durationMs())
+    }
+    out.durationsMs.sort()
+    return Result.Ok(out)
+}
+
+/// Runs a query for traces inside `Store.read` and gives the body of the answer.
+export fn listTraces(ctx: *FiberContext, store: *Store, q: *TraceQuery, deadline: i64) -> Result<String, StoreError> {
+    local started = sysClockNanos()
+    local traces = Summaries()
+    local found = gather(ctx, store, q, deadline, &traces)?
 
     local order = Vec<Place>()
     for s in traces.all { if passes(q, s) { order.push(Place { trace: s }) } }
@@ -372,7 +405,7 @@ export fn listTraces(ctx: *FiberContext, store: *Store, q: *TraceQuery, deadline
     if q.interval > 0 { writeBuckets(&w, &order, q.interval) }
     w.key("more")
     w.valueBool(order.length() > q.offset + q.limit)
-    writeStats(&w, partial, rows + stats.rows, bytes + stats.bytes, started)
+    writeStats(&w, found.partial, found.rows, found.bytes, started)
     w.endObject()
     return Result.Ok(w.out.clone())
 }

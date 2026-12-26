@@ -6,7 +6,8 @@ The store is a set of named objects, on a disk (one file each) or in a bucket (o
 |---|---|
 | `journal/<n>` | what came in at about the same time: the rows of each request as a small segment |
 | `segments/<time>-<random>` | the rows of one stream and one day, as an [xl-column](https://github.com/hasirciogluhq/xl-column) segment |
-| `catalog/<version>` | JSON with every segment, the first journal entry that still counts, the API keys, the dashboard users and their sessions |
+| `catalog/<version>` | JSON with every segment, the first journal entry that still counts, the API keys, the dashboard users and their sessions, the alerts and what has fired |
+| `alerts/<turn>` | on a shared bucket: which server checked the alerts in a turn |
 | `damaged/<n>` | copies of journal entries that could not be read |
 
 No object is ever changed. Numbers have 20 digits, so that names sort like them.
@@ -46,6 +47,7 @@ A data directory belongs to one process, which holds a lock on `lock`. A second 
 starts the new process first.
 
 Several servers may write to one bucket. The rows another server has taken in are found once they are in segments, up to 6 minutes later.
+A server that checks [alerts](alerts.md) reads the others' journal entries before each check, so it finds them sooner.
 
 The bucket must honour `If-None-Match: *` when several writers race. At its start the server lets 8 of them race and does not start
 unless exactly one wins. This finds a service that ignores the header; one that fails only now and then may pass.

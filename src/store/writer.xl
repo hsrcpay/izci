@@ -22,13 +22,20 @@ const TRUST_NANOS: i64 = 600000000000
 
 /// A request that waits for its part to be durable. It stands on the stack of its fiber.
 export class Waiting {
-    part: Arc<Part>
+    part: Option<Arc<Part>>     // without one the request is to read what others have written
     finished: Signal
     failure: Option<StoreError>
 
-    fn init(self, part: Arc<Part>) {
+    fn init(self, part: Option<Arc<Part>>) {
         self.part = part
         self.failure = Option.None
+    }
+}
+
+fn sizeOf(w: *Waiting) -> usize {
+    switch w.part {
+        case Option.Some(p) { return p.get().bytes.length() }
+        case Option.None { return 0 }
     }
 }
 
@@ -112,7 +119,7 @@ export class JournalWriter {
             switch self.incoming.recv(ctx) {
                 case Option.Some(first) {
                     batch.push(first)
-                    bytes = first.part.get().bytes.length()
+                    bytes = sizeOf(first)
                 }
                 case Option.None { return }
             }
@@ -121,7 +128,7 @@ export class JournalWriter {
                 switch self.incoming.tryRecv() {
                     case Option.Some(more) {
                         batch.push(more)
-                        bytes += more.part.get().bytes.length()
+                        bytes += sizeOf(more)
                     }
                     case Option.None { break }
                 }
@@ -130,11 +137,33 @@ export class JournalWriter {
         }
     }
 
-    /// Writes one entry and wakes everybody in `batch`.
+    /// Writes one entry, reads what others wrote when somebody asks for that, and wakes everybody in `batch`.
     fn write(self, ctx: *FiberContext, batch: *Vec<*Waiting>) {
         local parts = Vec<Arc<Part>>()
-        for w in *batch { parts.push((*w).part.clone()) }
-        local result = self.store(ctx, &parts)
+        local looks = Vec<*Waiting>()
+        local writes = Vec<*Waiting>()
+        for w in *batch {
+            switch (*w).part {
+                case Option.Some(p) {
+                    parts.push(p.clone())
+                    writes.push(*w)
+                }
+                case Option.None { looks.push(*w) }
+            }
+        }
+        if !parts.isEmpty() { self.writeEntry(ctx, &writes, &parts) }
+        if !looks.isEmpty() {
+            local looked = self.catchUp(ctx)
+            if looked.isErr() {
+                local e = looked.unwrapErr()
+                for w in looks { (*w).failure = Option.Some(StoreError.Failed(describe(&e))) }
+            }
+        }
+        for w in *batch { (*w).finished.fire() }       // `w` is gone after this
+    }
+
+    fn writeEntry(self, ctx: *FiberContext, batch: *Vec<*Waiting>, parts: *Vec<Arc<Part>>) {
+        local result = self.store(ctx, parts)
         local failed = result.isErr()
         if failed {
             local e = result.unwrapErr()
@@ -142,7 +171,6 @@ export class JournalWriter {
             for w in *batch { (*w).failure = Option.Some(StoreError.Failed(describe(&e))) }
         } else if self.isFailing() { info(self.log, "the journal can be written again") }
         __builtin_atomicStore(&self.failing, failed ? 1 : 0, MemoryOrder.release)
-        for w in *batch { (*w).finished.fire() }       // `w` is gone after this
     }
 
     fn store(self, ctx: *FiberContext, parts: *Vec<Arc<Part>>) -> Result<bool, StoreError> {

@@ -12,7 +12,7 @@ A login to the dashboard (below) works with its cookie instead.
 | Scope | Allows |
 |---|---|
 | `ingest` | `/api/v1/ingest`, `/v1/logs`, `/v1/traces`, `/v1/metrics` |
-| `query` | `/api/v1/query`, `/api/v1/traces`, `/api/v1/metrics`, `/api/v1/streams`, `/api/v1/tail` |
+| `query` | `/api/v1/query`, `/api/v1/traces`, `/api/v1/metrics`, `/api/v1/streams`, `/api/v1/tail`, `GET` of `/api/v1/alerts/...` |
 | `admin` | everything, also the keys |
 
 A key without a scope or for other streams gets 403, a wrong one 401.
@@ -263,12 +263,51 @@ Server-sent events. `rows` has an array of new rows, oldest first, about every h
 that rows were left out, because more than 500 came at once or the reader was too slow. With several servers on one bucket it shows what
 came in through the server that is asked.
 
+## Alerts
+
+[alerts.md](alerts.md) says what rules do. Reading needs `query`, and a key limited to streams sees the rules and incidents of those;
+everything else needs `admin`.
+
+### `/api/v1/alerts/rules`
+
+`GET` gives `{"rules":[...],"intervalSeconds":30}`. `POST` makes a rule (201), `PUT /api/v1/alerts/rules/<id>` replaces one with a whole
+new one, `DELETE` removes it and its incidents (204). At most 100 rules.
+
+| Member | |
+|---|---|
+| `name` | required |
+| `source` | `logs`, `traces` or `metrics` |
+| `stream` | the name of the source when missing |
+| `filters` | as in a query |
+| `measure` | of logs `count` (default), `sum`, `avg`, `min`, `max`; of traces `count` (default), `error_count`, `error_rate`, `p50`, `p95`, `p99`; of metrics an `agg`, or the default of the metric when missing |
+| `field` | of a log measure other than `count` |
+| `metric` | required for metrics |
+| `op` | `above`, `below` or `no_data` |
+| `threshold` | a number; not needed with `no_data` |
+| `windowSeconds` | 60 to 86400 |
+| `forSeconds` | 0 (default) to 86400 |
+| `severity` | `warning` (default) or `critical` |
+| `channels` | ids, at most 10 |
+| `enabled` | `true` when missing |
+
+A rule in an answer also has `id`, `state`, `since`, `error`, `value` (left out when this server has made no check) and `checkedAt`.
+
+### `/api/v1/alerts/channels`
+
+`POST` with `{"name":"on-call","kind":"slack","url":"https://hooks.slack.com/services/..."}` (201); `kind` is `slack` or `webhook`. `GET`
+lists them with the address cut to its host. `DELETE /api/v1/alerts/channels/<id>` (204) also takes it out of the rules.
+`POST /api/v1/alerts/channels/<id>/test` sends one test message: 204, or 502 with why it did not arrive. At most 20 channels.
+
+### `GET /api/v1/alerts/history`
+
+`{"incidents":[{"id","rule","name","severity","startedAt","endedAt","value","peak","notifyError"}]}`, the newest first. `endedAt` is empty
+while the alert fires.
+
 ## State of the server
 
 `GET /health` answers 200 while the program runs. `GET /ready` answers 503 while the last write to the store failed.
 
 ## Not built
 
-- Alerts.
 - Deleting a stream, percentiles in `/api/v1/query`, regular expressions, SQL.
 - A limit on the number of series of a stream when points come in.

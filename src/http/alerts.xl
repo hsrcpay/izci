@@ -1,0 +1,327 @@
+// The routes of alerts: rules, channels and what has fired. Whoever may query reads them; administrators change them.
+from "std" import String, Vec, Option, Result, sysClockNanos
+from "github.com/hasirciogluhq/xl-web" import Problem, Request, Response, empty, json, problem
+from "../alert/index" import Alerts, MAX_CHANNELS, MAX_RULES, parseAddress, parseChannel, parseRule, reset, shownAddress, standingOf
+from "../auth/keys" import Grant, Scope
+from "../json" import RawJson, jsonable
+from "../row/time" import formatTime
+from "../store/index" import AlertChannel, AlertRule, Incident, State, randomName
+from "app" import App, jsonText, storeProblem
+
+@jsonable
+class ChannelInfo {
+    id: String
+    name: String
+    kind: String
+    url: String             // without path and query
+}
+
+@jsonable
+class ChannelList { channels: Vec<ChannelInfo> }
+
+@jsonable
+class RuleInfo {
+    id: String
+    name: String
+    source: String
+    stream: String
+    filters: RawJson
+    measure: String
+    field: String
+    metric: String
+    op: String
+    threshold: f64
+    windowSeconds: i64
+    forSeconds: i64
+    severity: String
+    channels: Vec<String>
+    enabled: bool
+    state: String           // "normal", "pending", "firing", "resolved", "error" or "paused"
+    since: String           // empty for a rule that was never anything but normal
+    error: String
+    value: Option<f64>      // of the last check, when this server made it
+    checkedAt: String
+}
+
+@jsonable
+class RuleList {
+    rules: Vec<RuleInfo>
+    intervalSeconds: i64    // how often the rules are checked; 0 when this server does not check them
+}
+
+@jsonable
+class IncidentInfo {
+    id: String
+    rule: String
+    name: String
+    severity: String
+    startedAt: String
+    endedAt: String         // empty while it fires
+    value: f64
+    peak: f64
+    notifyError: String
+}
+
+@jsonable
+class History { incidents: Vec<IncidentInfo> }
+
+fn channelInfo(c: *AlertChannel) -> ChannelInfo {
+    local out = ChannelInfo()
+    out.id = c.id.clone()
+    out.name = c.name.clone()
+    out.kind = c.kind.clone()
+    out.url = shownAddress(&c.url)
+    return out
+}
+
+fn ruleInfo(alerts: *Alerts, state: *State, r: *AlertRule) -> RuleInfo {
+    local standing = standingOf(state, &r.id)
+    local live = alerts.liveOf(&r.id)
+    local out = RuleInfo()
+    out.id = r.id.clone()
+    out.name = r.name.clone()
+    out.source = r.source.clone()
+    out.stream = r.stream.clone()
+    out.filters = RawJson(r.filters.clone())
+    out.measure = r.measure.clone()
+    out.field = r.field.clone()
+    out.metric = r.metric.clone()
+    out.op = r.op.clone()
+    out.threshold = r.threshold
+    out.windowSeconds = r.windowSeconds
+    out.forSeconds = r.forSeconds
+    out.severity = r.severity.clone()
+    out.channels = r.channels.clone()
+    out.enabled = r.enabled
+    out.state = r.enabled ? standing.state.clone() : String("paused")
+    out.since = standing.since > 0 ? formatTime(standing.since) : String()
+    out.error = standing.error.clone()
+    out.value = r.enabled ? live.value : Option.None
+    out.checkedAt = live.checkedAt > 0 ? formatTime(live.checkedAt) : String()
+    return out
+}
+
+/// `GET /api/v1/alerts/rules`
+export fn getRules(app: *App, req: *Request) -> Result<Response, Problem> {
+    local grant = app.authorize(req, Scope.Query)?
+    local state = app.store.state()
+    local out = RuleList()
+    out.intervalSeconds = app.alerts.intervalMs / 1000
+    for r in state.get().rules { if grant.mayUse(&r.stream) { out.rules.push(ruleInfo(app.alerts, state.get(), r)) } }
+    return Result.Ok(json(&out))
+}
+
+/// The rule of the request, whose channels exist.
+fn ruleOf(req: *Request) -> Result<AlertRule, Problem> {
+    switch parseRule(&String(req.body())) {
+        case Result.Err(why) { return Result.Err(problem(422, why)) }
+        case Result.Ok(r) { return Result.Ok(r) }
+    }
+}
+
+fn knowsChannels(s: *State, rule: *AlertRule) -> bool {
+    for id in rule.channels {
+        local found = false
+        for c in s.channels { if c.id.equals(id) { found = true } }
+        if !found { return false }
+    }
+    return true
+}
+
+/// `POST /api/v1/alerts/rules`
+export fn postRule(app: *App, req: *Request) -> Result<Response, Problem> {
+    app.authorize(req, Scope.Admin)?
+    local rule = ruleOf(req)?
+    local now = sysClockNanos()
+    rule.id = randomName()
+    rule.created = now
+    rule.revision = now
+    local why = String()
+    local (of, refused) = (&rule, &why)
+    local added = app.store.change(req.fiber(), |s: *State| -> bool {
+        refused.clear()
+        if s.rules.length() >= MAX_RULES { refused.append("there are too many rules") }
+        else if !knowsChannels(s, of) { refused.append("channels: there is no such channel") }
+        if refused.length() > 0 { return false }
+        s.rules.push(copyRule(of))
+        return true
+    })
+    if added.isErr() { return Result.Err(storeProblem(&added.unwrapErr())) }
+    if !added.unwrap() { return Result.Err(problem(422, why)) }
+    local state = app.store.state()
+    local out = ruleInfo(app.alerts, state.get(), &rule)
+    return Result.Ok(json(&out, 201))
+}
+
+/// `PUT /api/v1/alerts/rules/:id`: the whole rule. It starts again: an alert that fires ends without a message.
+export fn putRule(app: *App, req: *Request) -> Result<Response, Problem> {
+    app.authorize(req, Scope.Admin)?
+    local rule = ruleOf(req)?
+    rule.id = String(req.param("id"))
+    local now = sysClockNanos()
+    rule.revision = now
+    local why = String()
+    local status = 404
+    local (of, refused, code) = (&rule, &why, &status)
+    local changed = app.store.change(req.fiber(), |s: *State| -> bool {
+        refused.clear()
+        *code = 404
+        for r, i in s.rules {
+            if !r.id.equals(&of.id) { continue }
+            if !knowsChannels(s, of) {
+                *code = 422
+                refused.append("channels: there is no such channel")
+                return false
+            }
+            of.created = r.created
+            s.rules.set(i, copyRule(of))
+            reset(s, &of.id, now)
+            return true
+        }
+        refused.append("no such rule")
+        return false
+    })
+    if changed.isErr() { return Result.Err(storeProblem(&changed.unwrapErr())) }
+    if !changed.unwrap() { return Result.Err(problem(status, why)) }
+    app.alerts.forget(&rule.id)
+    local state = app.store.state()
+    local out = ruleInfo(app.alerts, state.get(), &rule)
+    return Result.Ok(json(&out))
+}
+
+/// `DELETE /api/v1/alerts/rules/:id`, with its history.
+export fn deleteRule(app: *App, req: *Request) -> Result<Response, Problem> {
+    app.authorize(req, Scope.Admin)?
+    local id = String(req.param("id"))
+    local which = &id
+    local done = app.store.change(req.fiber(), |s: *State| -> bool {
+        local before = s.rules.length()
+        s.rules.retain(|r: *AlertRule| !r.id.equals(which))
+        if s.rules.length() == before { return false }
+        reset(s, which, 0)
+        s.incidents.retain(|i: *Incident| !i.rule.equals(which))
+        return true
+    })
+    if done.isErr() { return Result.Err(storeProblem(&done.unwrapErr())) }
+    app.alerts.forget(&id)
+    return done.unwrap() ? Result.Ok(empty(204)) : Result.Err(problem(404, "no such rule"))
+}
+
+fn copyRule(r: *AlertRule) -> AlertRule {
+    local c = AlertRule()
+    c.id = r.id.clone()
+    c.name = r.name.clone()
+    c.source = r.source.clone()
+    c.stream = r.stream.clone()
+    c.filters = r.filters.clone()
+    c.measure = r.measure.clone()
+    c.field = r.field.clone()
+    c.metric = r.metric.clone()
+    c.op = r.op.clone()
+    c.threshold = r.threshold
+    c.windowSeconds = r.windowSeconds
+    c.forSeconds = r.forSeconds
+    c.severity = r.severity.clone()
+    c.channels = r.channels.clone()
+    c.enabled = r.enabled
+    c.created = r.created
+    c.revision = r.revision
+    return c
+}
+
+/// `GET /api/v1/alerts/channels`
+export fn getChannels(app: *App, req: *Request) -> Result<Response, Problem> {
+    app.authorize(req, Scope.Query)?
+    local state = app.store.state()
+    local out = ChannelList()
+    for c in state.get().channels { out.channels.push(channelInfo(c)) }
+    return Result.Ok(json(&out))
+}
+
+/// `POST /api/v1/alerts/channels`
+export fn postChannel(app: *App, req: *Request) -> Result<Response, Problem> {
+    app.authorize(req, Scope.Admin)?
+    local read = parseChannel(&String(req.body()))
+    if read.isErr() { return Result.Err(problem(422, read.unwrapErr())) }
+    local channel = read.unwrap()
+    local address = parseAddress(&channel.url)
+    if address.isErr() { return Result.Err(problem(422, address.unwrapErr())) }
+    channel.id = randomName()
+    channel.created = sysClockNanos()
+    local of = &channel
+    local added = app.store.change(req.fiber(), |s: *State| -> bool {
+        if s.channels.length() >= MAX_CHANNELS { return false }
+        local c = AlertChannel()
+        c.id = of.id.clone()
+        c.name = of.name.clone()
+        c.kind = of.kind.clone()
+        c.url = of.url.clone()
+        c.created = of.created
+        s.channels.push(c)
+        return true
+    })
+    if added.isErr() { return Result.Err(storeProblem(&added.unwrapErr())) }
+    if !added.unwrap() { return Result.Err(problem(409, "there are too many channels")) }
+    local out = channelInfo(&channel)
+    return Result.Ok(json(&out, 201))
+}
+
+/// `DELETE /api/v1/alerts/channels/:id`. Rules that notify it stop doing so.
+export fn deleteChannel(app: *App, req: *Request) -> Result<Response, Problem> {
+    app.authorize(req, Scope.Admin)?
+    local id = String(req.param("id"))
+    local which = &id
+    local done = app.store.change(req.fiber(), |s: *State| -> bool {
+        local before = s.channels.length()
+        s.channels.retain(|c: *AlertChannel| !c.id.equals(which))
+        if s.channels.length() == before { return false }
+        for r in s.rules { r.channels.retain(|c: *String| !c.equals(which)) }
+        return true
+    })
+    if done.isErr() { return Result.Err(storeProblem(&done.unwrapErr())) }
+    return done.unwrap() ? Result.Ok(empty(204)) : Result.Err(problem(404, "no such channel"))
+}
+
+/// `POST /api/v1/alerts/channels/:id/test`: one message that says it is a test.
+export fn testChannel(app: *App, req: *Request) -> Result<Response, Problem> {
+    app.authorize(req, Scope.Admin)?
+    local id = String(req.param("id"))
+    local state = app.store.state()
+    for c in state.get().channels {
+        if !c.id.equals(&id) { continue }
+        switch app.alerts.test(req.fiber(), c) {
+            case Result.Ok(done) { return Result.Ok(empty(204)) }
+            case Result.Err(why) { return Result.Err(problem(502, why.clone())) }
+        }
+    }
+    return Result.Err(problem(404, "no such channel"))
+}
+
+/// `GET /api/v1/alerts/history`: what fired, the newest first.
+export fn getHistory(app: *App, req: *Request) -> Result<Response, Problem> {
+    local grant = app.authorize(req, Scope.Query)?
+    local state = app.store.state()
+    local out = History()
+    local all = &state.get().incidents
+    local i = all.length()
+    while i > 0 {
+        i -= 1
+        local incident = all.get(i)
+        local allowed = grant.streams.isEmpty()
+        for r in state.get().rules { if r.id.equals(&incident.rule) && grant.mayUse(&r.stream) { allowed = true } }
+        if !allowed { continue }
+        local info = IncidentInfo()
+        info.id = incident.id.clone()
+        info.rule = incident.rule.clone()
+        info.name = incident.name.clone()
+        info.severity = incident.severity.clone()
+        info.startedAt = formatTime(incident.startedAt)
+        info.endedAt = incident.endedAt > 0 ? formatTime(incident.endedAt) : String()
+        info.value = incident.value
+        // While it fires, the furthest value this server has seen.
+        info.peak = incident.endedAt > 0 ? incident.peak : app.alerts.liveOf(&incident.rule).peak.unwrapOr(incident.peak)
+        info.notifyError = incident.notifyError.clone()
+        out.incidents.push(info)
+    }
+    return Result.Ok(json(&out))
+}

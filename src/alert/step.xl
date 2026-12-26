@@ -1,0 +1,77 @@
+// Where a rule goes from where it stands, given what one check found. No clock and no storage: the same input gives the same output.
+from "std" import String, Option, assert
+
+/// How long a rule says "resolved" before it is just normal again.
+const RESOLVED_NANOS: i64 = 3600000000000
+
+export struct Standing {
+    state: String           // "normal", "pending", "firing", "resolved" or "error"
+    since: i64
+    error: String
+}
+
+/// What one check found: whether the condition holds, or why that is not known.
+export struct Outcome {
+    holds: bool
+    error: String           // empty when the check worked
+}
+
+export fn normalStanding() -> Standing { return Standing { state: String("normal"), since: 0, error: String() } }
+
+/// The new standing of a rule whose condition must hold for `forNanos` before it fires.
+export fn step(before: *Standing, found: *Outcome, forNanos: i64, now: i64) -> Standing {
+    local state = String("normal")
+    local error = found.error.clone()
+    local firing = before.state.equals("firing")
+    if error.length() > 0 {
+        // A check that fails says nothing about the condition: an alert that fires goes on firing.
+        state = String(firing ? "firing" : "error")
+    } else if found.holds {
+        if firing || forNanos == 0 || before.state.equals("pending") && now - before.since >= forNanos { state = String("firing") }
+        else { state = String("pending") }
+    } else if firing || before.state.equals("resolved") && now - before.since < RESOLVED_NANOS {
+        state = String("resolved")
+    }
+    local since = state.equals(&before.state) ? before.since : now
+    return Standing { state: state, since: since, error: error }
+}
+
+/// Whether the two differ in what is stored.
+export fn differs(a: *Standing, b: *Standing) -> bool { return !a.state.equals(&b.state) || !a.error.equals(&b.error) }
+
+export fn started(before: *Standing, after: *Standing) -> bool { return after.state.equals("firing") && !before.state.equals("firing") }
+
+export fn ended(before: *Standing, after: *Standing) -> bool { return before.state.equals("firing") && !after.state.equals("firing") }
+
+#if test
+fn holds(yes: bool) -> Outcome { return Outcome { holds: yes, error: String() } }
+fn failed() -> Outcome { return Outcome { holds: false, error: String("no") } }
+
+@test fn pendingThenFiringThenResolved() {
+    local a = normalStanding()
+    local b = step(&a, &holds(true), 100, 1000)
+    assert!(b.state.equals("pending") && b.since == 1000 && !started(&a, &b))
+    local c = step(&b, &holds(true), 100, 1050)
+    assert!(c.state.equals("pending") && c.since == 1000 && !differs(&b, &c))
+    local d = step(&c, &holds(true), 100, 1100)
+    assert!(d.state.equals("firing") && started(&c, &d))
+    local e = step(&d, &holds(false), 100, 1200)
+    assert!(e.state.equals("resolved") && ended(&d, &e))
+    assert!(!differs(&e, &step(&e, &holds(false), 100, 1300)))
+    assert!(step(&e, &holds(false), 100, 1200 + RESOLVED_NANOS).state.equals("normal"))
+}
+
+@test fn withoutAWaitItFiresAtOnce() {
+    assert!(step(&normalStanding(), &holds(true), 0, 5).state.equals("firing"))
+    local pending = step(&normalStanding(), &holds(true), 100, 5)
+    assert!(step(&pending, &holds(false), 100, 6).state.equals("normal"))
+}
+
+@test fn aFailedCheckEndsNoAlert() {
+    local firing = step(&normalStanding(), &holds(true), 0, 5)
+    local still = step(&firing, &failed(), 0, 6)
+    assert!(still.state.equals("firing") && still.error.equals("no") && !ended(&firing, &still) && still.since == 5)
+    local broken = step(&normalStanding(), &failed(), 0, 5)
+    assert!(broken.state.equals("error") && step(&broken, &holds(false), 0, 6).state.equals("normal"))
+}
+#endif

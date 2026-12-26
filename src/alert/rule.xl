@@ -1,0 +1,149 @@
+// What a rule and a channel may be, and how they are read from what a user sends.
+from "std" import String, Vec, Option, Result, format, assert, toF64
+from "../ingest/intake" import isStreamName
+from "../json" import RawJson, decode, jsonable
+from "../query/index" import parseFilters
+from "../query/query" import FilterBody
+from "../query/traces" import encodeFilters
+from "../store/index" import AlertChannel, AlertRule
+
+export const MAX_RULES = 100
+export const MAX_CHANNELS = 20
+const MAX_NOTIFIED = 10
+const LEAST_WINDOW = 60
+const MOST_SECONDS = 86400
+
+@jsonable
+export class RuleBody {
+    name: String
+    source: String
+    @optional stream: String
+    @optional filters: Vec<FilterBody>
+    @optional measure: String
+    @optional field: String
+    @optional metric: String
+    op: String
+    @optional threshold: RawJson
+    windowSeconds: i64
+    forSeconds: Option<i64>
+    @optional severity: String
+    @optional channels: Vec<String>
+    enabled: Option<bool>
+}
+
+@jsonable
+export class ChannelBody {
+    name: String
+    kind: String
+    url: String
+}
+
+fn isName(name: *String) -> bool { return name.trim().length() > 0 && name.length() <= 100 }
+
+fn isOneOf(text: *String, all: str) -> bool {
+    for one in String(all).split(" ") { if text.equals(one.asStr()) { return true } }
+    return false
+}
+
+/// The rule that `text` describes, without id and times, or what is wrong with it.
+export fn parseRule(text: *String) -> Result<AlertRule, String> {
+    local body = decode<RuleBody>(text.asStr())?
+    local r = AlertRule()
+    if !isName(&body.name) { return Result.Err(String("name: must have 1 to 100 bytes")) }
+    r.name = body.name.trim()
+    if !isOneOf(&body.source, "logs traces metrics") { return Result.Err(String("source: must be logs, traces or metrics")) }
+    r.source = body.source.clone()
+    r.stream = body.stream.clone()
+    if r.stream.length() == 0 { r.stream = body.source.clone() }
+    if !isStreamName(&r.stream) { return Result.Err(String("stream: not a name of a stream")) }
+    r.filters = encodeFilters(&body.filters)
+    if r.filters.length() == 0 { r.filters = String("[]") }
+    local read = parseFilters(&r.filters)
+    if read.isErr() { return Result.Err(read.unwrapErr()) }
+
+    if !isOneOf(&body.op, "above below no_data") { return Result.Err(String("op: must be above, below or no_data")) }
+    r.op = body.op.clone()
+    r.threshold = 0.0
+    if !r.op.equals("no_data") {
+        local x: f64 = 0.0
+        // `x - x` is 0 for every number, and not for infinity and NaN.
+        if !toF64(&body.threshold.text, &x) || x - x != 0.0 { return Result.Err(String("threshold: must be a number")) }
+        r.threshold = x
+    }
+
+    r.measure = body.measure.clone()
+    r.field = String()
+    r.metric = String()
+    if r.source.equals("logs") {
+        if r.measure.length() == 0 { r.measure = String("count") }
+        if !isOneOf(&r.measure, "count sum avg min max") { return Result.Err(String("measure: must be count, sum, avg, min or max")) }
+        if !r.measure.equals("count") {
+            if body.field.length() == 0 { return Result.Err(String("field: is missing")) }
+            r.field = body.field.clone()
+        }
+    } else if r.source.equals("traces") {
+        if r.measure.length() == 0 { r.measure = String("count") }
+        if !isOneOf(&r.measure, "count error_count error_rate p50 p95 p99") {
+            return Result.Err(String("measure: must be count, error_count, error_rate, p50, p95 or p99"))
+        }
+    } else {
+        if body.metric.length() == 0 { return Result.Err(String("metric: is missing")) }
+        r.metric = body.metric.clone()
+        if r.measure.length() > 0 && !isOneOf(&r.measure, "avg min max sum count increase rate p50 p95 p99") {
+            return Result.Err(String("measure: must be avg, min, max, sum, count, increase, rate, p50, p95 or p99"))
+        }
+    }
+
+    r.windowSeconds = body.windowSeconds
+    if r.windowSeconds < LEAST_WINDOW || r.windowSeconds > MOST_SECONDS { return Result.Err(String("windowSeconds: must be 60 to 86400")) }
+    r.forSeconds = body.forSeconds.unwrapOr(0)
+    if r.forSeconds < 0 || r.forSeconds > MOST_SECONDS { return Result.Err(String("forSeconds: must be 0 to 86400")) }
+    r.severity = body.severity.clone()
+    if r.severity.length() == 0 { r.severity = String("warning") }
+    if !isOneOf(&r.severity, "warning critical") { return Result.Err(String("severity: must be warning or critical")) }
+    if body.channels.length() > MAX_NOTIFIED { return Result.Err(format("channels: more than {}", MAX_NOTIFIED)) }
+    r.channels = Vec<String>()
+    for c in body.channels { if !r.channels.contains(c) { r.channels.push(c.clone()) } }
+    r.enabled = body.enabled.unwrapOr(true)
+    return Result.Ok(r)
+}
+
+/// The channel that `text` describes, without id and time. The address is checked by `notify.xl`.
+export fn parseChannel(text: *String) -> Result<AlertChannel, String> {
+    local body = decode<ChannelBody>(text.asStr())?
+    if !isName(&body.name) { return Result.Err(String("name: must have 1 to 100 bytes")) }
+    if !isOneOf(&body.kind, "webhook slack") { return Result.Err(String("kind: must be webhook or slack")) }
+    local c = AlertChannel()
+    c.name = body.name.trim()
+    c.kind = body.kind.clone()
+    c.url = body.url.clone()
+    return Result.Ok(c)
+}
+
+#if test
+fn why(members: str) -> String {
+    local text = String("{\"name\":\"n\",\"source\":\"logs\",\"op\":\"above\",\"threshold\":1,\"windowSeconds\":60")
+    text.append(members)
+    text.append("}")
+    switch parseRule(&text) {
+        case Result.Ok(_) { return String() }
+        case Result.Err(e) { return e }
+    }
+}
+
+@test fn whatIsWrongWithARule() {
+    assert!(why("").length() == 0)
+    assert!(why(",\"source\":\"x\"").startsWith("source: ") && why(",\"op\":\"over\"").startsWith("op: "))
+    assert!(why(",\"threshold\":\"a\"").startsWith("threshold: ") && why(",\"measure\":\"p95\"").startsWith("measure: "))
+    assert!(why(",\"measure\":\"avg\"").startsWith("field: ") && why(",\"source\":\"metrics\"").startsWith("metric: "))
+    assert!(why(",\"windowSeconds\":5").startsWith("windowSeconds: ") && why(",\"forSeconds\":-1").startsWith("forSeconds: "))
+    assert!(why(",\"filters\":[{\"field\":\"a\",\"op\":\"is\"}]").startsWith("filters[0].op"))
+    assert!(why(",\"source\":\"traces\",\"measure\":\"error_rate\"").length() == 0)
+}
+
+@test fn aRuleGetsItsDefaults() {
+    local r = parseRule(&String("{\"name\":\" n \",\"source\":\"traces\",\"op\":\"no_data\",\"windowSeconds\":300}")).unwrap()
+    assert!(r.name.equals("n") && r.stream.equals("traces") && r.measure.equals("count") && r.filters.equals("[]"))
+    assert!(r.enabled && r.severity.equals("warning") && r.forSeconds == 0 && r.threshold == 0.0)
+}
+#endif

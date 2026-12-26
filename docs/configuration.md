@@ -21,6 +21,8 @@ Each setting is a flag and an environment variable; the flag wins. `izci --help`
 | `--query-timeout` | `IZCI_QUERY_TIMEOUT` | `30s` | |
 | `--redact-fields` | `IZCI_REDACT_FIELDS` | `password,secret,...` | names, compared without case |
 | `--admin-user` | `IZCI_ADMIN_USER` | `admin` | |
+| `--alert-interval` | `IZCI_ALERT_INTERVAL` | `30s` | how often alerts are checked; 0 to not check them on this server |
+| `--alert-allow-private` | `IZCI_ALERT_ALLOW_PRIVATE` | off | notifications may go to addresses inside the network |
 | `--log-level` | `IZCI_LOG_LEVEL` | `info` | |
 | `--log-format` | `IZCI_LOG_FORMAT` | `json` | or `text` |
 

@@ -4,6 +4,7 @@ from "std/thread/thread" import sleepMs
 from "github.com/hasirciogluhq/xl-cmd" import Cmd, Context, Exit
 from "github.com/hasirciogluhq/xl-log" import Logger, Output, error, field, info, warn
 from "github.com/hasirciogluhq/xl-web" import Router, Server
+from "alert/index" import Alerts
 from "auth/keys" import adminOf
 from "auth/throttle" import Throttle
 from "config" import Config, addSettings, readConfig
@@ -77,6 +78,8 @@ fn serveFrom(objects: Objects, config: *Config, log: *Logger) -> i32 {
     app.throttle = Throttle()
     app.info = infoOf(config)
     app.dashboard = loadDashboard()
+    local alerts = Alerts(&store, log, config.queryTimeoutMs, config.alertIntervalMs, config.alertAllowPrivate)
+    app.alerts = &alerts
     local router = Router()
     addRoutes(&router, &app, config.maxBody)
     local server = Server(&router)
@@ -86,7 +89,9 @@ fn serveFrom(objects: Objects, config: *Config, log: *Logger) -> i32 {
     server.maxBody = config.maxBody
     server.onListen = quiet
     info(log, "serving", field("version", VERSION), field("host", &config.host), field("port", config.port as u64))
+    alerts.start()
     local code = server.run()
+    alerts.stop()                   // before the store, which it uses
     store.stop()                    // no request is left that waits for it
     info(log, "stopped")
     return code
