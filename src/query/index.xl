@@ -196,6 +196,47 @@ fn scanOf(ctx: *FiberContext, store: *Store, query: *Query, pieces: *Vec<Piece>,
     return s
 }
 
+/// What a scan looked at.
+export struct Stats {
+    partial: bool
+    rows: u64
+    bytes: u64
+}
+
+/// Gives the rows of the stream that pass `query` to `sink`, newest pieces first. Inside `Store.read`.
+export fn scanInto(ctx: *FiberContext, store: *Store, query: *Query, sink: Sink, deadline: i64) -> Result<Stats, StoreError> {
+    local pieces = store.pieces(&query.stream, query.first, query.last)
+    pieces.sortBy(newestPiece)
+    local scan = scanOf(ctx, store, query, &pieces, sink, deadline)
+    run(&scan)?
+    return Result.Ok(Stats { partial: scan.partial, rows: scan.rows, bytes: scan.bytes })
+}
+
+/// Rows as JSON objects, oldest first, each with its time.
+export class TimedRows {
+    rows: Vec<String>
+    times: Vec<i64>
+    more: bool              // there are further ones than `limit`
+    stats: Stats
+}
+
+/// The oldest `query.limit` rows that pass. Inside `Store.read`.
+export fn oldestRows(ctx: *FiberContext, store: *Store, query: *Query, deadline: i64) -> Result<TimedRows, StoreError> {
+    local pieces = store.pieces(&query.stream, query.first, query.last)
+    pieces.sortBy(oldestPiece)
+    local rows = RowSink(query.limit + 1, true)
+    local sink: Sink = rows
+    local scan = scanOf(ctx, store, query, &pieces, sink, deadline)
+    run(&scan)?
+    local out = TimedRows()
+    out.more = rows.hits.length() > query.limit
+    if out.more { rows.hits.truncate(query.limit) }
+    for h in rows.hits { out.times.push(h.time) }
+    out.rows = scan.collect(&rows.hits, 0)?
+    out.stats = Stats { partial: scan.partial, rows: scan.rows, bytes: scan.bytes }
+    return Result.Ok(out)
+}
+
 /// The rows among `pieces` that a query for rows asks for, as JSON objects. For whoever has the pieces already.
 export fn rowsOf(ctx: *FiberContext, store: *Store, query: *Query, pieces: *Vec<Piece>, deadline: i64) -> Result<Vec<String>, StoreError> {
     local rows = RowSink(query.offset + query.limit, query.oldestFirst)

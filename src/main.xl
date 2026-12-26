@@ -15,7 +15,7 @@ from "store/index" import Disk, Objects, S3, S3Settings, Store, StoreError, desc
 const LOCK_TRIES = 30
 
 @entry fn main(argc: i32, argv: **u8) -> i32 {
-    local app = Cmd(NAME, "Takes logs in, keeps them on a disk or in S3, and searches them").version(VERSION)
+    local app = Cmd(NAME, "Takes logs and traces in, keeps them on a disk or in S3, and searches them").version(VERSION)
     addSettings(app)
     app.run(serve)
     return app.main(argc, argv)

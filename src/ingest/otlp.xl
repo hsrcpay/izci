@@ -6,7 +6,7 @@ from "../row/row" import Field, Row, rowAt, LEVEL, MESSAGE, SERVICE, SPAN_ID, TR
 from "../row/writer" import putJson
 from "intake" import Intake
 
-const SERVICE_NAME = "service.name"
+export const SERVICE_NAME = "service.name"
 /// Maps inside maps deeper than this become JSON text.
 const FLAT_DEPTH = 32
 
@@ -32,10 +32,15 @@ fn rowOf(record: *LogRecord, resource: *Resource, scope: *String, now: i64) -> R
     if record.eventName.length() > 0 { row.putText("event_name", &record.eventName) }
     if scope.length() > 0 { row.putText("scope", scope) }
     putAll(&row, "", &record.attributes, 0)
-    for a in resource.attributes {
-        if !a.key.equals(SERVICE_NAME) { put(&row, format("resource.{}", &a.key), &a.value.value, 0) }
-    }
+    putResource(&row, resource)
     return row
+}
+
+/// The attributes of the resource except the name of the service, which has a field of its own.
+export fn putResource(row: *Row, resource: *Resource) {
+    for a in resource.attributes {
+        if !a.key.equals(SERVICE_NAME) { put(row, format("resource.{}", &a.key), &a.value.value, 0) }
+    }
 }
 
 fn nameOf(level: Level) -> str {
@@ -69,7 +74,7 @@ fn putAll(row: *Row, prefix: str, attributes: *Vec<KeyValue>, depth: usize) {
     }
 }
 
-fn put(row: *Row, name: String, v: *OtlpValue, depth: usize) {
+export fn put(row: *Row, name: String, v: *OtlpValue, depth: usize) {
     switch *v {
         case OtlpValue.None { }
         case OtlpValue.Map(map) {
@@ -91,7 +96,7 @@ fn keep(row: *Row, name: String, value: Value) {
     if !row.has(name.asStr()) { row.fields.push(Field { name: name, value: value }) }
 }
 
-fn hexOf(bytes: *String) -> String {
+export fn hexOf(bytes: *String) -> String {
     local out = String(bytes.length() * 2, b'0')
     hexEncode(bytes.cstr(), bytes.length(), out.cstr())
     return out
@@ -110,7 +115,7 @@ fn jsonOf(v: *OtlpValue) -> String {
 }
 
 /// The depth is bounded by the limits of the OTLP reader.
-fn writeJson(w: *JsonWriter, v: *OtlpValue) {
+export fn writeJson(w: *JsonWriter, v: *OtlpValue) {
     switch *v {
         case OtlpValue.None { w.valueNull() }
         case OtlpValue.Text(text) { w.valueString(text.asStr()) }

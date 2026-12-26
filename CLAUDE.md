@@ -1,6 +1,6 @@
 # izci
 
-An observability server in xlang: logs now, later traces, metrics, alerts and a dashboard.
+An observability server in xlang: logs and traces now, later metrics, alerts and a dashboard.
 
 ## Commits
 

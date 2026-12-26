@@ -46,8 +46,8 @@ source = "https://github.com/hasirciogluhq/xl-log.git"
 
 [[package]]
 name = "github.com/hasirciogluhq/xl-otlp"
-version = "v0.1.0"
-commit = "ee0d07d2515dfb5ccacbf6738b0b880c4a2f8dbf"
+version = "v0.2.0"
+commit = "c46605ef02bef9233aba374c6f339f9bb59ec837"
 source = "https://github.com/hasirciogluhq/xl-otlp.git"
 
 [[package]]

@@ -210,6 +210,7 @@ def api(program, args, env):
     row = server.query("logs")["rows"][0]
     check((row["service"], row["level"], row["message"]) == ("worker", "error", "broken"), f"an OTLP record: {row}")
 
+    traces(server)
     keys(server)
     tail(server)
     dashboard(server)
@@ -218,6 +219,63 @@ def api(program, args, env):
     again = Server(program, args, env).wait()
     check(again.query(aggregates=[{"fn": "count"}])["groups"][0]["count"] == 500, "the rows after a restart")
     again.stop()
+
+
+def spans(trace, start, service, items):
+    """An OTLP body with spans of one service: (span id, parent id, name, offset ms, duration ms, failed)."""
+    out = []
+    for span, parent, name, offset, took, failed in items:
+        begin = start + offset * 1_000_000
+        s = {"traceId": trace, "spanId": span, "name": name, "kind": 2, "startTimeUnixNano": str(begin),
+             "endTimeUnixNano": str(begin + took * 1_000_000),
+             "attributes": [{"key": "http.response.status_code", "value": {"intValue": "500" if failed else "200"}}]}
+        if parent:
+            s["parentSpanId"] = parent
+        if failed:
+            s["status"] = {"code": 2, "message": "boom"}
+        out.append(s)
+    return {"resourceSpans": [{"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service}}]},
+                               "scopeSpans": [{"spans": out}]}]}
+
+
+def traces(server):
+    """Two traces, one of them sent by two services and one with a failure."""
+    start = time.time_ns() - 60_000_000_000
+    one, two = "a" * 32, "b" * 32
+    for body in (spans(one, start, "api", [("1" * 16, "", "POST /pay", 0, 100, False), ("2" * 16, "1" * 16, "db", 10, 20, False)]),
+                 spans(one, start, "vault", [("3" * 16, "1" * 16, "reveal", 40, 30, False)]),
+                 spans(two, start + 1_000_000_000, "api", [("4" * 16, "", "GET /pay", 0, 500, True)])):
+        status, data = server.call("POST", "/v1/traces", body)
+        check((status, data) == (200, b"{}"), f"OTLP traces: {status} {data}")
+    status, data = server.call("POST", "/v1/traces", {"resourceSpans": [{"scopeSpans": [{"spans": [{"name": "no ids"}]}]}]})
+    check(status == 200 and json.loads(data)["partialSuccess"]["rejectedSpans"] == "1", f"a span without ids: {data}")
+
+    def listed(**members):
+        body = {"stream": "traces", "from": stamp(-3600), "to": stamp(3600), **members}
+        status, data = server.call("POST", "/api/v1/traces", body)
+        check(status == 200, f"traces {members}: {status} {data[:300]}")
+        return json.loads(data)
+
+    found = listed(interval="1h")
+    check(found["total"] == 2 and [t["traceId"] for t in found["traces"]] == [two, one], f"the list of traces: {found}")
+    first = found["traces"][1]
+    check((first["name"], first["service"], first["durationMs"], first["spans"], first["errors"], first["status"], first["services"],
+           first["rootMissing"], first["httpStatus"]) == ("POST /pay", "api", 100, 3, 0, "ok", ["api", "vault"], False, "200"), f"a summary: {first}")
+    check(found["traces"][0]["error"] == "boom" and sum(b["count"] for b in found["buckets"]) == 2, f"errors and buckets: {found}")
+    check([t["traceId"] for t in listed(filters=[{"field": "service", "op": "eq", "value": "vault"}])["traces"]] == [one], "one service")
+    check(listed(filters=[{"field": "service", "op": "eq", "value": "vault"}])["traces"][0]["spans"] == 3, "all spans of a filtered trace")
+    check([t["traceId"] for t in listed(status="error")["traces"]] == [two], "traces that failed")
+    check([t["traceId"] for t in listed(status="ok", name="pay")["traces"]] == [one], "traces that did not")
+    check([t["traceId"] for t in listed(minDurationMs=200)["traces"]] == [two], "slow traces")
+    check(listed(limit=1, offset=1)["traces"][0]["traceId"] == one and listed(limit=1)["more"], "pages")
+
+    status, data = server.call("GET", "/api/v1/traces/" + one.upper())
+    trace = json.loads(data)
+    check(status == 200 and [(s["name"], s["offset_ms"], s["service"]) for s in trace["spans"]]
+          == [("POST /pay", 0, "api"), ("db", 10, "api"), ("reveal", 40, "vault")], f"one trace: {status} {data[:400]}")
+    check(trace["spans"][1]["parent_span_id"] == "1" * 16 and trace["spans"][1]["duration_ms"] == 20, "the fields of a span")
+    check(server.call("GET", "/api/v1/traces/" + "c" * 32)[0] == 404, "no such trace")
+    check(server.call("GET", "/api/v1/traces/xyz")[0] == 400, "no trace id")
 
 
 def keys(server):

@@ -27,7 +27,7 @@ struct Group {
 }
 
 /// The values of a field in a row group as small numbers: `of[row]` is 0 without a value and else 1 + an index into `texts`.
-class Codes {
+export class Codes {
     of: Vec<u32>
     texts: Vec<String>
     known: HashMap<String, u32>
@@ -49,7 +49,7 @@ class Codes {
 }
 
 /// The numbers of a field in a row group.
-class Numbers {
+export class Numbers {
     has: Vec<bool>
     of: Vec<f64>
 
@@ -246,7 +246,7 @@ fn addNumber(t: *Total, x: f64) {
     t.n++
 }
 
-fn codesOf(g: *RowGroup, name: *String, mask: *Vec<bool>) -> Result<Codes, StoreError> {
+export fn codesOf(g: *RowGroup, name: *String, mask: *Vec<bool>) -> Result<Codes, StoreError> {
     local out = Codes(g.rows)
     for column in g.columnsOf(name) {
         local block = g.block(*column)?
@@ -293,7 +293,7 @@ fn textOf(v: *Value) -> String {
 }
 
 /// For `Count` every value counts, for the others the numbers do.
-fn numbersOf(g: *RowGroup, a: *Aggregate) -> Result<Numbers, StoreError> {
+export fn numbersOf(g: *RowGroup, a: *Aggregate) -> Result<Numbers, StoreError> {
     local out = Numbers(g.rows)
     if a.field.length() == 0 {
         for row in 0..g.rows { out.has.set(row, true) }

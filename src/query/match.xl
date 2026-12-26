@@ -189,7 +189,7 @@ fn orderPasses(op: Op, order: i32) -> bool {
 }
 
 /// Whether `lower` is in `text`, without regard to the case of ASCII letters. `lower` has none in upper case.
-fn containsFolded(text: str, lower: str) -> bool {
+export fn containsFolded(text: str, lower: str) -> bool {
     if lower.len == 0 { return true }
     if lower.len > text.len { return false }
     local first = lower[0]

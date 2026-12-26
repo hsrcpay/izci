@@ -1,0 +1,182 @@
+// Turns the spans of an OTLP request into rows, one for each span. The list of traces and the view of one trace are made from them.
+from "std" import String, Vec, JsonWriter, format
+from "github.com/hasirciogluhq/xl-column" import Value
+from "github.com/hasirciogluhq/xl-otlp" import Value as OtlpValue, ExportTraceServiceRequest, KeyValue, Resource, Span, SpanKind, StatusCode, attribute
+from "../row/row" import Row, rowAt, SERVICE, SPAN_ID, TRACE_ID, PARENT_SPAN_ID, NAME, KIND, DURATION, STATUS, STATUS_MESSAGE
+from "../row/time" import formatTime
+from "intake" import Intake, REDACTED
+from "otlp" import SERVICE_NAME, hexOf, put, putResource, writeJson
+
+/// The fields a span row has on its own. An attribute of the same name gets `_` in front, so that it is not lost.
+const OWN: [str; 11] = [TRACE_ID, SPAN_ID, PARENT_SPAN_ID, NAME, KIND, SERVICE, DURATION, STATUS, STATUS_MESSAGE, "events", "links"]
+
+export fn takeSpans(traces: *ExportTraceServiceRequest, into: *Intake) {
+    for r in traces.resourceSpans {
+        for s in r.scopeSpans {
+            for span in s.spans {
+                if span.traceId.length() == 0 || span.spanId.length() == 0 {
+                    into.reject(String("a span needs a trace id of 16 bytes and a span id of 8 bytes"))
+                    continue
+                }
+                into.add(rowOf(span, &r.resource, &s.scope.name, into))
+            }
+        }
+    }
+}
+
+fn rowOf(span: *Span, resource: *Resource, scope: *String, into: *Intake) -> Row {
+    local start = span.startTimeUnixNano
+    local row = rowAt(start == 0 || start > 9223372036854775807 ? into.now : start as i64)
+    row.putText(TRACE_ID, &hexOf(&span.traceId))
+    row.putText(SPAN_ID, &hexOf(&span.spanId))
+    if span.parentSpanId.length() > 0 { row.putText(PARENT_SPAN_ID, &hexOf(&span.parentSpanId)) }
+    row.putText(NAME, &span.name)
+    local kind = kindName(span.spanKind())
+    if kind.len > 0 { row.putText(KIND, &String(kind)) }
+    local service = attribute(&resource.attributes, SERVICE_NAME)
+    if service != nil { put(&row, String(SERVICE), service, 32) }
+    row.put(DURATION, Value.Float(span.duration() as f64 / 1000000.0))
+    switch span.status.kind() {
+        case StatusCode.Unset { }
+        case StatusCode.Ok { row.putText(STATUS, &String("ok")) }
+        case StatusCode.Error { row.putText(STATUS, &String("error")) }
+    }
+    if span.status.message.length() > 0 { row.putText(STATUS_MESSAGE, &span.status.message) }
+    if scope.length() > 0 { row.putText("scope", scope) }
+    for a in span.attributes {
+        local name = a.key.clone()
+        for own in OWN { if a.key.equals(*own) { name = format("_{}", &a.key) } }
+        put(&row, name, &a.value.value, 0)
+    }
+    putResource(&row, resource)
+    if !span.events.isEmpty() { row.putText("events", &eventsOf(span, into)) }
+    if !span.links.isEmpty() { row.putText("links", &linksOf(span, into)) }
+    return row
+}
+
+fn kindName(kind: SpanKind) -> str {
+    switch kind {
+        case SpanKind.Unspecified { return "" }
+        case SpanKind.Internal { return "internal" }
+        case SpanKind.Server { return "server" }
+        case SpanKind.Client { return "client" }
+        case SpanKind.Producer { return "producer" }
+        case SpanKind.Consumer { return "consumer" }
+    }
+}
+
+/// `[{"time":..,"name":..,"attributes":{..}}]`
+fn eventsOf(span: *Span, into: *Intake) -> String {
+    local w = JsonWriter()
+    w.beginArray()
+    for event in span.events {
+        w.beginObject()
+        w.key("time")
+        local at = event.timeUnixNano
+        w.valueString(formatTime(at > 9223372036854775807 ? into.now : at as i64).asStr())
+        w.key("name")
+        w.valueString(event.name.asStr())
+        writeAttributes(&w, &event.attributes, into)
+        w.endObject()
+    }
+    w.endArray()
+    return w.out.clone()
+}
+
+/// `[{"trace_id":..,"span_id":..,"attributes":{..}}]`
+fn linksOf(span: *Span, into: *Intake) -> String {
+    local w = JsonWriter()
+    w.beginArray()
+    for link in span.links {
+        w.beginObject()
+        w.key("trace_id")
+        w.valueString(hexOf(&link.traceId).asStr())
+        w.key("span_id")
+        w.valueString(hexOf(&link.spanId).asStr())
+        writeAttributes(&w, &link.attributes, into)
+        w.endObject()
+    }
+    w.endArray()
+    return w.out.clone()
+}
+
+/// The member `attributes`, left out without any. The values of secret names are not written, also inside maps.
+fn writeAttributes(w: *JsonWriter, attributes: *Vec<KeyValue>, into: *Intake) {
+    if attributes.isEmpty() { return }
+    w.key("attributes")
+    writeMembers(w, attributes, into)
+}
+
+fn writeMembers(w: *JsonWriter, attributes: *Vec<KeyValue>, into: *Intake) {
+    w.beginObject()
+    for a in *attributes {
+        w.key(a.key.asStr())
+        if into.isSecret(a.key.asStr()) {
+            w.valueString(REDACTED)
+            continue
+        }
+        switch a.value.value {
+            case OtlpValue.Map(map) {
+                local members = &map.values
+                writeMembers(w, members, into)
+            }
+            default { writeJson(w, &a.value.value) }
+        }
+    }
+    w.endObject()
+}
+
+#if test
+from "std" import assert
+from "github.com/hasirciogluhq/xl-otlp" import Encoding, readTraces
+from "../row/writer" import putJson
+from "intake" import testRules
+
+/// The rows that the spans written with `spans` give, each as its time and its fields.
+fn read(spans: str) -> String {
+    local body = String("{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"api\"}},{\"key\":\"host\",\"value\":{\"stringValue\":\"h1\"}}]},\"scopeSpans\":[{\"spans\":[")
+    body.append(spans)
+    body.append("]}]}]}")
+    local traces = readTraces(&body, Encoding.Json).unwrap()
+    local rules = testRules()
+    rules.retentionDays = 0
+    local intake = Intake(&rules, 5000)
+    takeSpans(&traces, &intake)
+    local out = String()
+    for row in intake.rows {
+        local w = JsonWriter()
+        w.beginObject()
+        for f in row.fields {
+            w.key(f.name.asStr())
+            putJson(&w, &f.value)
+        }
+        w.endObject()
+        out.append(format("{} {}\n", row.time, &w.out))
+    }
+    if intake.rejected > 0 { out.append(format("{} rejected", intake.rejected)) }
+    return out
+}
+
+const IDS = "\"traceId\":\"5b8efff798038103d269b633813fc60c\",\"spanId\":\"eee19b7ec3c1b174\""
+
+@test fn aSpanBecomesARow() {
+    local s = String("{")
+    s.append(IDS)
+    s.append(",\"parentSpanId\":\"eee19b7ec3c1b173\",\"name\":\"GET /x\",\"kind\":2,\"startTimeUnixNano\":\"1000\",\"endTimeUnixNano\":\"2501000\",\"status\":{\"code\":2,\"message\":\"boom\"},\"attributes\":[{\"key\":\"name\",\"value\":{\"stringValue\":\"n\"}},{\"key\":\"password\",\"value\":{\"stringValue\":\"p\"}}]}")
+    local got = read(s.asStr())
+    assert!(got.equals("1000 {\"trace_id\":\"5b8efff798038103d269b633813fc60c\",\"span_id\":\"eee19b7ec3c1b174\",\"parent_span_id\":\"eee19b7ec3c1b173\",\"name\":\"GET /x\",\"kind\":\"server\",\"service\":\"api\",\"duration_ms\":2.5,\"status\":\"error\",\"status_message\":\"boom\",\"_name\":\"n\",\"password\":\"[redacted]\",\"resource.host\":\"h1\"}\n"))
+}
+
+@test fn secretsInEventsAndLinksAreNotStored() {
+    local s = String("{")
+    s.append(IDS)
+    s.append(",\"events\":[{\"timeUnixNano\":\"0\",\"name\":\"e\",\"attributes\":[{\"key\":\"m\",\"value\":{\"kvlistValue\":{\"values\":[{\"key\":\"password\",\"value\":{\"stringValue\":\"hunter2\"}}]}}}]}],")
+    s.append("\"links\":[{\"traceId\":\"5b8efff798038103d269b633813fc60c\",\"spanId\":\"eee19b7ec3c1b174\",\"attributes\":[{\"key\":\"password\",\"value\":{\"stringValue\":\"hunter2\"}}]}]}")
+    local got = read(s.asStr())
+    assert!(!got.contains("hunter2") && got.contains("[redacted]"))
+}
+
+@test fn aSpanWithoutBothIdsIsRejected() {
+    assert!(read("{\"spanId\":\"eee19b7ec3c1b174\"},{\"traceId\":\"5b8efff798038103d269b633813fc60c\"}").equals("2 rejected"))
+}
+#endif

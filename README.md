@@ -1,9 +1,9 @@
 # izci
 
-An observability server in [xlang](https://github.com/hasirciogluhq/xlang). It takes logs in over HTTP, keeps them on a disk or in an S3
+An observability server in [xlang](https://github.com/hasirciogluhq/xlang). It takes logs and traces in over HTTP, keeps them on a disk or in an S3
 bucket, and searches them. One program, no database.
 
-Logs work, with a dashboard in the browser. Traces, metrics and alerts are not built yet.
+Logs and traces work. The dashboard in the browser shows logs. Metrics and alerts are not built yet.
 
 ## Start
 

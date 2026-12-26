@@ -3,9 +3,9 @@ from "github.com/hasirciogluhq/xl-web" import Decompress, Next, Problem, Request
 from "std" import Result
 from "app" import App, failures
 from "dashboard" import dashboardFile
-from "ingest" import postOtlp, postRecords
+from "ingest" import postOtlpLogs, postOtlpTraces, postRecords
 from "keys" import deleteKey, getKeys, postKey
-from "query" import getStreams, getTail, postQuery
+from "query" import getStreams, getTail, getTrace, postQuery, postTraces
 from "server" import getServer
 from "session" import deleteSession, getSession, postSession, putPassword
 from "users" import deleteUser, getUsers, patchUser, postUser
@@ -22,8 +22,11 @@ export fn addRoutes(router: *Router, app: *App, maxBody: usize) {
     router.use(Decompress(maxBody))
 
     router.post("/api/v1/ingest", move |req: *Request| postRecords(app, req))
-    router.post("/v1/logs", move |req: *Request| postOtlp(app, req))
+    router.post("/v1/logs", move |req: *Request| postOtlpLogs(app, req))
+    router.post("/v1/traces", move |req: *Request| postOtlpTraces(app, req))
     router.post("/api/v1/query", move |req: *Request| postQuery(app, req))
+    router.post("/api/v1/traces", move |req: *Request| postTraces(app, req))
+    router.get("/api/v1/traces/:id", move |req: *Request| getTrace(app, req))
     router.get("/api/v1/streams", move |req: *Request| getStreams(app, req))
     router.get("/api/v1/tail", move |req: *Request| getTail(app, req))
     router.get("/api/v1/keys", move |req: *Request| getKeys(app, req))
