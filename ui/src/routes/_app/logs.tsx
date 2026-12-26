@@ -1,6 +1,6 @@
 import * as React from "react"
-import { createFileRoute } from "@tanstack/react-router"
-import { ChevronLeftIcon, ChevronRightIcon, RefreshCwIcon, SearchIcon, SearchXIcon, ScrollTextIcon, XIcon } from "lucide-react"
+import { createFileRoute, Link } from "@tanstack/react-router"
+import { ChevronLeftIcon, ChevronRightIcon, RefreshCwIcon, SearchIcon, SearchXIcon, ScrollTextIcon, WaypointsIcon, XIcon } from "lucide-react"
 
 import { CopyButton, Failed, LevelBadge } from "@/components/common"
 import { LogVolume } from "@/components/log-volume"
@@ -19,6 +19,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { api, type GroupsAnswer, type Row, type RowsAnswer, type Stream } from "@/lib/api"
 import { clock, dateTime, num } from "@/lib/format"
 import { filtersOf, LEVELS, RANGES, term, type Range } from "@/lib/query"
+import { isTraceId, TRACE_STREAM } from "@/lib/traces"
 import { useLoad } from "@/lib/use-load"
 
 type Search = { stream?: string; range?: Range; q?: string; levels?: string }
@@ -263,6 +264,13 @@ function Line({ row, onPick }: { row: Row; onPick: (field: string, value: string
       </div>
       {trace !== undefined && (
         <SheetFooter>
+          {isTraceId(String(trace)) && (
+            <Button asChild>
+              <Link to="/traces/$traceId" params={{ traceId: String(trace).toLowerCase() }} search={{ stream: TRACE_STREAM, at: row.time }}>
+                <WaypointsIcon />Open the trace
+              </Link>
+            </Button>
+          )}
           <Button variant="outline" onClick={() => onPick("trace_id", String(trace))}>Show all lines of this trace</Button>
         </SheetFooter>
       )}

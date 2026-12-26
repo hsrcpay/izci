@@ -5,11 +5,16 @@ The server serves it at `/`. Log in with a username and a password; `docs/api.md
 | Page | For | |
 |---|---|---|
 | Logs | everyone | a stream and a time range, search, levels, volume over time, live tail, one record in full |
+| Traces | everyone | the traces of a time range with their p50 and p95 duration, filters by name, status, duration and span fields; one trace as a waterfall with the attributes of each span and its log lines |
 | API keys | admins | make and revoke |
 | Users | admins | add, change the role, disable, set a new password, delete |
 | Storage | admins | where the data is, its size by stream, the settings of the server |
 
 In the search, words match the message and `field:value` matches a field; quotes keep spaces together. All times are UTC.
+
+On Traces, words are a part of the name of the root span and `field:value` must match one span of the trace; a whole trace id and Enter
+opens that trace. A log line with a trace id has a link to its trace in the stream `traces`. The logs of a trace are looked for in the
+other streams, at most 20 of them, within an hour of its start.
 
 ## Working on it
 
@@ -21,7 +26,8 @@ then built with; the program does not build without it. `bun run dev` serves the
 
 ## Not built
 
-- Pages for traces (the server has the API, `docs/api.md`), metrics and alerts.
+- Pages for metrics and alerts.
+- Sorting traces by duration; the list is in the order of time.
 - An overview page.
 - Fonts other than the Latin ones; other letters use a font of the system.
 - Tests in a browser.

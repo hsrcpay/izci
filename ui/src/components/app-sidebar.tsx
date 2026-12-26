@@ -59,7 +59,7 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
               <SidebarMenu>
                 {group.items.map((item) => (
                   <SidebarMenuItem key={item.to}>
-                    <SidebarMenuButton asChild tooltip={item.title} isActive={path === item.to}>
+                    <SidebarMenuButton asChild tooltip={item.title} isActive={path === item.to || path.startsWith(`${item.to}/`)}>
                       <Link to={item.to} onClick={() => setOpenMobile(false)}>
                         <item.icon />
                         <span>{item.title}</span>
