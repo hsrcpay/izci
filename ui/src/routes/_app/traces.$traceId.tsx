@@ -13,7 +13,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { api, ApiError, type Row, type RowsAnswer, type Stream } from "@/lib/api"
 import { clock, dateTime, num } from "@/lib/format"
 import { term } from "@/lib/query"
-import { around, cause, ms, pretty, rangeSince, serviceColors, totalMs, TRACE_STREAM, tree, visible, type Span } from "@/lib/traces"
+import { around, cause, ms, pretty, rangeSince, serviceColors, totalMs, traceStreamOf, tree, visible, type Span } from "@/lib/traces"
 import { useLoad } from "@/lib/use-load"
 import { cn } from "@/lib/utils"
 
@@ -52,7 +52,18 @@ async function readTrace(id: string, stream: string, at: string | undefined, sig
 
 function TracePage() {
   const { traceId } = Route.useParams()
-  const { stream = TRACE_STREAM, at } = Route.useSearch()
+  const { stream: named, at } = Route.useSearch()
+  const streams = useLoad(
+    async (signal) => (named ? { streams: [] } : api<{ streams: Stream[] }>("GET", "/api/v1/streams", undefined, signal)),
+    [named],
+  )
+  if (named) return <StreamTrace traceId={traceId} stream={named} at={at} />
+  if (streams.error && !streams.data) return <Failed title="The streams cannot be read" error={streams.error} retry={streams.reload} />
+  if (!streams.data) return <Skeleton className="h-64 w-full" />
+  return <StreamTrace traceId={traceId} stream={traceStreamOf(streams.data.streams.map((s) => s.name)) ?? "traces"} at={at} />
+}
+
+function StreamTrace({ traceId, stream, at }: { traceId: string; stream: string; at?: string }) {
   const trace = useLoad((signal) => readTrace(traceId, stream, at, signal), [traceId, stream, at])
 
   const back = (

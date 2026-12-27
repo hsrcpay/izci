@@ -16,8 +16,11 @@ In the search, words match the message and `field:value` matches a field; quotes
 
 On Traces, words are a part of the name of the root span and `field:value` must match one span of the trace; a whole trace id and Enter
 opens that trace. On Metrics only `field:value` filters count. A rate, increase, count or sum shows finished intervals only, and
-an interval is never shorter than a minute. A log line with a trace id has a link to its trace in the stream `traces`. The logs of a trace are looked for in the
-other streams, at most 20 of them, within an hour of its start.
+an interval is never shorter than a minute.
+
+A log line with a trace id has a link to its trace. The trace is looked for in the stream named like the one of the line (`shop-logs` and
+`shop-traces`), else in `traces`, else in the first whose name ends in `traces`; Traces opens with the same choice. The logs of a trace are
+looked for in the other streams, at most 20 of them, within an hour of its start.
 
 ## Working on it
 

@@ -19,7 +19,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { api, type GroupsAnswer, type Row, type RowsAnswer, type Stream } from "@/lib/api"
 import { clock, dateTime, num } from "@/lib/format"
 import { filtersOf, LEVELS, RANGES, term, type Range } from "@/lib/query"
-import { isTraceId, TRACE_STREAM } from "@/lib/traces"
+import { isTraceId, traceStreamOf } from "@/lib/traces"
 import { useLoad } from "@/lib/use-load"
 
 type Search = { stream?: string; range?: Range; q?: string; levels?: string }
@@ -226,7 +226,7 @@ function StreamLogs({ stream, names }: { stream: string; names: string[] }) {
 
       <Sheet open={!!open} onOpenChange={(o) => !o && setOpen(null)}>
         <SheetContent className="w-full gap-0 overflow-y-auto sm:max-w-lg">
-          {open && <Line row={open} onPick={pick} />}
+          {open && <Line row={open} traceStream={traceStreamOf(names, stream)} onPick={pick} />}
         </SheetContent>
       </Sheet>
     </>
@@ -234,7 +234,7 @@ function StreamLogs({ stream, names }: { stream: string; names: string[] }) {
 }
 
 /** Everything of one record. */
-function Line({ row, onPick }: { row: Row; onPick: (field: string, value: string) => void }) {
+function Line({ row, traceStream, onPick }: { row: Row; traceStream?: string; onPick: (field: string, value: string) => void }) {
   const fields = Object.entries(row).filter(([k]) => k !== "time" && k !== "message")
   const trace = row.trace_id
   return (
@@ -266,7 +266,7 @@ function Line({ row, onPick }: { row: Row; onPick: (field: string, value: string
         <SheetFooter>
           {isTraceId(String(trace)) && (
             <Button asChild>
-              <Link to="/traces/$traceId" params={{ traceId: String(trace).toLowerCase() }} search={{ stream: TRACE_STREAM, at: row.time }}>
+              <Link to="/traces/$traceId" params={{ traceId: String(trace).toLowerCase() }} search={{ stream: traceStream, at: row.time }}>
                 <WaypointsIcon />Open the trace
               </Link>
             </Button>

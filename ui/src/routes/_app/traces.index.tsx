@@ -20,7 +20,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { api, type Stream } from "@/lib/api"
 import { clock, dateTime, num } from "@/lib/format"
 import { RANGES, type Range } from "@/lib/query"
-import { isTraceId, ms, TRACE_STREAM, traceSearch, type Bucket } from "@/lib/traces"
+import { isTraceId, ms, traceSearch, traceStreamOf, type Bucket } from "@/lib/traces"
 import { useLoad } from "@/lib/use-load"
 
 type Search = { stream?: string; range?: Range; q?: string; status?: "ok" | "error"; min?: number; order?: "asc" }
@@ -64,7 +64,7 @@ function TracesPage() {
   if (streams.error && !streams.data) return <Failed title="The streams cannot be read" error={streams.error} retry={streams.reload} />
   if (!streams.data) return <Skeleton className="h-64 w-full" />
   const names = streams.data.streams.map((s) => s.name).sort()
-  const stream = search.stream ?? (names.includes(TRACE_STREAM) ? TRACE_STREAM : names[0])
+  const stream = search.stream ?? traceStreamOf(names) ?? names[0]
   if (!stream) {
     return (
       <Empty className="border">

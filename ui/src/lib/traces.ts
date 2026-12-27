@@ -3,7 +3,18 @@ import type { Filter, Row } from "@/lib/api"
 import { filtersOf, intervalMs, RANGES, type Range } from "@/lib/query"
 
 /** Where OTLP spans go without a header. */
-export const TRACE_STREAM = "traces"
+const TRACE_STREAM = "traces"
+
+/**
+ * The stream that most likely has the spans. A sender may name its streams, such as `shop-logs` and `shop-traces`: the one
+ * named like the log stream wins, then `traces`, then any name that ends in it. Without such a name the answer is undefined.
+ */
+export function traceStreamOf(names: string[], logStream?: string): string | undefined {
+  const sibling = logStream?.replace(/logs$/, TRACE_STREAM)
+  if (sibling !== logStream && sibling && names.includes(sibling)) return sibling
+  if (names.includes(TRACE_STREAM)) return TRACE_STREAM
+  return [...names].sort().find((n) => n.endsWith(TRACE_STREAM))
+}
 
 /** A trace id is 32 hex digits. */
 export const isTraceId = (text: string) => /^[0-9a-f]{32}$/i.test(text.trim())

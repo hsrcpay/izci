@@ -1,11 +1,22 @@
 import { expect, test } from "bun:test"
 
-import { cause, isTraceId, latency, ms, rangeSince, serviceColors, totalMs, traceSearch, tree, visible, type Span } from "./traces"
+import { cause, isTraceId, latency, ms, rangeSince, serviceColors, totalMs, traceSearch, traceStreamOf, tree, visible, type Span } from "./traces"
 
 const span = (id: string, parent: string | undefined, offset = 0, duration = 1, service = "api"): Span => ({
   time: "2026-01-01T10:00:00.000Z", span_id: id, ...(parent ? { parent_span_id: parent } : {}), offset_ms: offset, duration_ms: duration, service,
 })
 const shape = (spans: Span[]) => tree(spans).map((n) => `${n.depth}:${n.span.span_id}`)
+
+test("the spans are in the stream named like the one of the log line", () => {
+  const names = ["api-logs", "shop-logs", "shop-traces"]
+  expect(traceStreamOf(names, "shop-logs")).toBe("shop-traces")
+  expect(traceStreamOf([...names, "traces"], "shop-logs")).toBe("shop-traces")
+  expect(traceStreamOf([...names, "traces"], "api-logs")).toBe("traces")
+  expect(traceStreamOf([...names, "traces"])).toBe("traces")
+  expect(traceStreamOf(["logs", "traces"], "logs")).toBe("traces")
+  expect(traceStreamOf(names)).toBe("shop-traces")
+  expect(traceStreamOf(["shop-logs"], "shop-logs")).toBeUndefined()
+})
 
 test("words are the name, fields are filters on spans", () => {
   expect(traceSearch('POST /pay service:api')).toEqual({ name: "POST /pay", filters: [{ field: "service", op: "contains", value: "api" }] })
