@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.1](https://github.com/hsrcpay/izci/compare/v0.8.0...v0.8.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* use the newest packages from their releases in place of vendor/ ([d50d3bc](https://github.com/hsrcpay/izci/commit/d50d3bccb7451bf75dfa5b6a3d713feba49a0304))
+
 ## [0.8.0](https://github.com/hsrcpay/izci/compare/v0.7.0...v0.8.0) (2026-12-29)
 
 
