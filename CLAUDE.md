@@ -21,7 +21,6 @@ An observability server in xlang: logs, traces, metrics, alerts and a dashboard.
 | `src/auth` | API keys, dashboard users, passwords and sessions | know HTTP |
 | `ui` | the dashboard: a TanStack Start single page app with shadcn/ui; its build writes `src/dashboard/`, which is not in git | show sample data; have a page without a server behind it |
 | `src/memory.xl` | the heap of the program: gives free memory back to the system | |
-| `vendor` | xl-cmd and xl-column with the changes that std v2 needs; goes away when their releases have them | get other changes |
 | `src/http` | routes; the only one besides `src/main.xl` that uses xl-web | |
 
 - `src/json.xl` is the only file that names the package of the JSON reader. xl-web will change when HTTP leaves xl-std; keep it that way.

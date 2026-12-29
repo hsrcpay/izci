@@ -35,7 +35,6 @@ RUN set -eu; \
 ENV PATH=/opt/xlang/bin:$PATH XLC=/opt/xlang/bin/xlc XLANG_STD=/opt/xlang/std
 WORKDIR /src
 COPY xlang.toml xlang.lock ./
-COPY vendor/ vendor/
 RUN xl pkg install
 COPY src/ src/
 COPY --from=ui /src/src/dashboard/ src/dashboard/

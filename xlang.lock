@@ -1,16 +1,28 @@
 # xlang.lock: written by `xl pkg`; do not edit.
 
 [[package]]
-name = "github.com/hasirciogluhq/xl-color"
+name = "github.com/hasirciogluhq/xl-cmd"
 version = "v0.1.3"
-commit = "bc04e6b2adf181377f7877e7245b0d88009c7415"
+commit = "7c48aad65e8c57528a1db874f72fed652eb2628b"
+source = "https://github.com/hasirciogluhq/xl-cmd.git"
+
+[[package]]
+name = "github.com/hasirciogluhq/xl-color"
+version = "v0.2.3"
+commit = "34cb693e9b2c73142fc3542e59dd39357fa16aa0"
 source = "https://github.com/hasirciogluhq/xl-color.git"
 indirect = true
 
 [[package]]
+name = "github.com/hasirciogluhq/xl-column"
+version = "v0.1.1"
+commit = "56ed58410cc3de8c00843f1575f7cdf6af83ee4c"
+source = "https://github.com/hasirciogluhq/xl-column.git"
+
+[[package]]
 name = "github.com/hasirciogluhq/xl-compress"
-version = "v0.1.0"
-commit = "68e185de03214b51c2714342662576727a08df23"
+version = "v0.1.1"
+commit = "8ddc73fec7c2cb13ca8f0a7ee261c54d8c0ae2ef"
 source = "https://github.com/hasirciogluhq/xl-compress.git"
 
 [[package]]
@@ -21,14 +33,14 @@ source = "https://github.com/hasirciogluhq/xl-disk.git"
 
 [[package]]
 name = "github.com/hasirciogluhq/xl-fiber"
-version = "v0.8.0"
-commit = "4df9b73569dcfdc16af2ff85325091dce9653ac8"
+version = "v0.8.1"
+commit = "322dce47ad379bffb87205bfdc818a9a95f8683a"
 source = "https://github.com/hasirciogluhq/xl-fiber.git"
 
 [[package]]
 name = "github.com/hasirciogluhq/xl-http"
-version = "v0.6.0"
-commit = "b9798b7663272775a1a9d59edb452647338fed64"
+version = "v0.6.1"
+commit = "6fcb09e1be2bd602ca5390db5140857ab7449177"
 source = "https://github.com/hasirciogluhq/xl-http.git"
 
 [[package]]
@@ -52,8 +64,8 @@ indirect = true
 
 [[package]]
 name = "github.com/hasirciogluhq/xl-s3"
-version = "v0.2.0"
-commit = "27da332786317887140b714347f81987ec023327"
+version = "v0.2.1"
+commit = "f8b939cc6b2d0899b4912c4b35c24cf614bd1fad"
 source = "https://github.com/hasirciogluhq/xl-s3.git"
 
 [[package]]
@@ -78,14 +90,14 @@ indirect = true
 
 [[package]]
 name = "github.com/hasirciogluhq/xl-web"
-version = "v0.8.0"
-commit = "b902e9b6475b5cbc24daf90ef691363110880568"
+version = "v0.8.1"
+commit = "58a586be8c66ce3a45403f1bf2604e20a2c5a44a"
 source = "https://github.com/hasirciogluhq/xl-web.git"
 
 [[package]]
 name = "github.com/hasirciogluhq/xl-ws"
-version = "v0.3.0"
-commit = "117bc03ebeafed119f0d0259d68604a571c4426a"
+version = "v0.3.1"
+commit = "7a25aa8efa708d15b223500e0321102a01887c99"
 source = "https://github.com/hasirciogluhq/xl-ws.git"
 indirect = true
 
