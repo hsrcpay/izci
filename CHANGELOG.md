@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.8.0](https://github.com/hsrcpay/izci/compare/v0.7.0...v0.8.0) (2026-12-29)
+
+
+### Features
+
+* add a container image and a send-only password from the settings ([#16](https://github.com/hsrcpay/izci/issues/16)) ([7bf3093](https://github.com/hsrcpay/izci/commit/7bf30938d2b2f9e315c8d7a39f01f548b13340ee))
+* write the journal into segments when SIGTERM or SIGINT ends the server ([072be54](https://github.com/hsrcpay/izci/commit/072be54982644bcd767433a70548a9f467360803))
+
+
+### Bug Fixes
+
+* **ui:** open a trace in the stream named like the one of its log line ([8daa59b](https://github.com/hsrcpay/izci/commit/8daa59b351ffec276165da4851a387e9bd58d37f))
+
+
+### Performance
+
+* use a tenth of the memory and build with xlc rc.32 and std v2.3.4 ([072be54](https://github.com/hsrcpay/izci/commit/072be54982644bcd767433a70548a9f467360803))
+
 ## [0.7.0](https://github.com/hsrcpay/izci/compare/v0.6.0...v0.7.0) (2026-12-26)
 
 
