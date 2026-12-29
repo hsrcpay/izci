@@ -36,6 +36,8 @@ const TICK_MS = 5000
 /// Reads that wait for a thread, for each reader thread.
 const WAITING_READS = 16
 const PROBES = 8
+/// A platform kills a server some seconds after it told it to stop. Nothing is lost when the flush does not finish: the journal has it.
+const FLUSH_MS = 10000
 
 export struct StoreSettings {
     flushMs: i64
@@ -127,8 +129,15 @@ export class Store {
         return Result.Err(StoreError.Failed(format("the storage is not safe to use: {} of {} writers created the same object (If-None-Match)", wins, PROBES)))
     }
 
-    /// Ends the work in the background. Call it once no fiber is inside another method: nobody would wake it.
-    fn stop(self) { self.threads.shutdown() }
+    /// Writes what is only in the journal into segments, for at most `FLUSH_MS`, and ends the work in the background. Other servers on
+    /// the same data then see all of it. Call it once no fiber is inside another method: nobody would wake it.
+    fn stop(self) {
+        local me = self
+        self.threads.blockOn(|ctx: *FiberContext| {
+            me.runOn(UPKEEP, ctx, |on: *FiberContext| { on.timeout(FLUSH_MS, || { me.upkeep.flush(on) }) })
+        })
+        self.threads.shutdown()
+    }
 
     /// Stores a part. When it returns `Ok`, the rows survive a crash and queries see them.
     fn append(self, ctx: *FiberContext, part: Part) -> Result<bool, StoreError> {

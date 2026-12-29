@@ -1,12 +1,16 @@
 // Objects in a bucket. Several processes may use the same one: see the journal and the catalog in store.xl.
 from "std" import String, Vec, Mutex, Result, format, mutexLock, mutexUnlock
 from "github.com/hasirciogluhq/xl-fiber/runtime" import FiberContext
-from "github.com/hasirciogluhq/xl-s3" import Bucket, Credentials, S3Error, describe
+from "github.com/hasirciogluhq/xl-s3" import Bucket, Credentials, S3Error, describe, s3Config
 from "error" import StoreError, mapped
 from "objects" import Objects
 
-/// How long one attempt of a request may take. The senders of logs wait for the first answers of a write.
-const ATTEMPT_MS = 15000
+/// How long one wait for the service and how long a whole request may take. The senders of logs wait for the first answers of a write.
+const WAIT_MS = 15000
+const REQUEST_MS = 60000
+const ATTEMPTS = 4
+/// Connections a thread keeps open. Each one holds the buffers of its TLS.
+const IDLE_CONNECTIONS = 2
 
 export struct S3Settings {
     endpoint: String
@@ -18,31 +22,41 @@ export struct S3Settings {
     pathStyle: bool
 }
 
+/// A `Bucket` belongs to the thread of its context, so each context gets its own.
+class Place {
+    ctx: *FiberContext
+    bucket: Bucket
+
+    fn init(self, ctx: *FiberContext, bucket: Bucket) {
+        self.ctx = ctx
+        self.bucket = bucket
+    }
+}
+
 export class S3 {
     settings: *S3Settings       // of the caller; they outlive it
     lock: Mutex
-    // A `Bucket` belongs to the thread of its context, so each context gets its own. They live as long as the program.
-    contexts: Vec<*FiberContext>
-    buckets: Vec<*Bucket>
+    places: Vec<*Place>         // they live as long as the program
 
     fn init(self, settings: *S3Settings) {
         self.settings = settings
-        self.contexts = Vec<*FiberContext>()
-        self.buckets = Vec<*Bucket>()
+        self.places = Vec<*Place>()
     }
 
-    fn bucketOf(self, ctx: *FiberContext) -> *Bucket {
+    fn bucketOf(self, ctx: *FiberContext) -> Result<*Bucket, StoreError> {
         mutexLock(&self.lock)
         defer mutexUnlock(&self.lock)
-        for c, i in self.contexts { if *c == ctx { return *self.buckets.get(i) } }
+        for p in self.places { if (*p).ctx == ctx { return Result.Ok(&(*p).bucket) } }
         local s = self.settings
-        local keys = Credentials(s.accessKey.clone(), s.secretKey.clone())
-        local made = new Bucket(ctx, &s.endpoint, s.region.clone(), &s.bucket, keys, s.pathStyle)
-        made.client.timeoutMs = ATTEMPT_MS
-        made.attempts = 4
-        self.contexts.push(ctx)
-        self.buckets.push(made)
-        return made
+        local config = s3Config(s.endpoint.clone(), s.region.clone(), s.bucket.clone())
+        config.pathStyle = s.pathStyle
+        config.attempts = ATTEMPTS
+        config.readMs = WAIT_MS
+        config.totalMs = REQUEST_MS
+        config.maxIdle = IDLE_CONNECTIONS
+        local place = new Place(ctx, mapped(Bucket.open(ctx, config, Credentials(s.accessKey.clone(), s.secretKey.clone())), errorOf)?)
+        self.places.push(place)
+        return Result.Ok(&place.bucket)
     }
 
     fn key(self, name: *String) -> String { return format("{}{}", &self.settings.prefix, name) }
@@ -52,7 +66,8 @@ fn errorOf(e: *S3Error) -> StoreError {
     switch *e {
         case S3Error.NotFound { return StoreError.NotFound }
         case S3Error.Precondition { return StoreError.Exists }
-        case S3Error.Denied, S3Error.Unreachable, S3Error.Refused, S3Error.Protocol { return StoreError.Failed(format("S3: {}", &describe(e))) }
+        case S3Error.Denied, S3Error.Unreachable, S3Error.Refused, S3Error.Protocol, S3Error.Redirect, S3Error.TooLarge,
+            S3Error.Checksum, S3Error.Invalid { return StoreError.Failed(format("S3: {}", &describe(e))) }
     }
 }
 
@@ -63,19 +78,19 @@ fn done(etag: Result<String, S3Error>) -> Result<bool, StoreError> {
 
 impl Objects for S3 {
     fn put(self, ctx: *FiberContext, name: *String, data: *String) -> Result<bool, StoreError> {
-        return done(self.bucketOf(ctx).put(&self.key(name), data))
+        return done(self.bucketOf(ctx)?.put(&self.key(name), data))
     }
 
     fn create(self, ctx: *FiberContext, name: *String, data: *String) -> Result<bool, StoreError> {
-        return done(self.bucketOf(ctx).putIfAbsent(&self.key(name), data))
+        return done(self.bucketOf(ctx)?.putIfAbsent(&self.key(name), data))
     }
 
     fn get(self, ctx: *FiberContext, name: *String) -> Result<String, StoreError> {
-        return mapped(self.bucketOf(ctx).get(&self.key(name)), errorOf)
+        return mapped(self.bucketOf(ctx)?.get(&self.key(name)), errorOf)
     }
 
     fn getRange(self, ctx: *FiberContext, name: *String, offset: u64, n: usize) -> Result<String, StoreError> {
-        local part = mapped(self.bucketOf(ctx).getRange(&self.key(name), offset, n), errorOf)?
+        local part = mapped(self.bucketOf(ctx)?.getRange(&self.key(name), offset, n), errorOf)?
         if part.length() != n { return Result.Err(StoreError.Failed(format("S3: {} bytes instead of {}", part.length(), n))) }
         return Result.Ok(part)
     }
@@ -85,7 +100,7 @@ impl Objects for S3 {
         local last = after.length() > 0 ? format("{}{}", &prefix, after) : String()
         local out = Vec<String>()
         while true {
-            local page = mapped(self.bucketOf(ctx).listPage(&prefix, &last, 1000), errorOf)?
+            local page = mapped(self.bucketOf(ctx)?.listPage(&prefix, &last, 1000), errorOf)?
             for o in page.objects { out.push(o.key.slice(prefix.length(), o.key.length() - prefix.length())) }
             if !page.more || page.objects.isEmpty() { return Result.Ok(out) }
             last = page.objects.last().key.clone()
@@ -93,7 +108,7 @@ impl Objects for S3 {
     }
 
     fn delete(self, ctx: *FiberContext, name: *String) -> Result<bool, StoreError> {
-        return mapped(self.bucketOf(ctx).delete(&self.key(name)), errorOf)
+        return mapped(self.bucketOf(ctx)?.delete(&self.key(name)), errorOf)
     }
 
     fn isShared(self) -> bool { return true }

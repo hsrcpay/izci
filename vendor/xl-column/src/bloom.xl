@@ -1,0 +1,66 @@
+// Bloom filters: a few bits for each text of a block that say surely when a text is not there.
+from "std" import String, Vec, xxh64, format, assert
+from "texts" import Texts
+
+const BITS_PER_ENTRY = 10       // with 7 probes, one absent text in about 120 is not recognized
+const PROBES = 7
+
+/// Appends the filter of the entries of `texts`; its size in bytes.
+export fn putBloom(out: *String, texts: *Texts) -> usize {
+    local start = out.length()
+    local size = (texts.entryCount() * BITS_PER_ENTRY + 7) / 8
+    out.append(&String(size, 0))
+    for i in 0..texts.entryCount() {
+        local s = texts.entry(i)
+        local hash = xxh64(s.ptr, s.len, 0)
+        for probe in 0 as u64..PROBES {
+            local bit = bitOf(hash, probe, size)
+            out.ptr[start + bit / 8] = out.ptr[start + bit / 8] | 1 << (bit & 7) as u8
+        }
+    }
+    return size
+}
+
+fn bitOf(hash: u64, probe: u64, size: usize) -> usize {
+    local step = hash >> 32 | 1
+    return (((hash & 0xFFFFFFFF) + probe * step) % (size as u64 * 8)) as usize
+}
+
+/// The filters of one column, one for each group.
+export class Blooms {
+    bytes: String
+    ends: Vec<usize>        // where the filter of group i ends
+
+    fn init(self, bytes: String, ends: Vec<usize>) {
+        self.bytes = bytes
+        self.ends = ends
+    }
+
+    /// False when no row of the group has exactly this text. True is wrong for about one text in 120.
+    fn mayContain(self, group: usize, text: *String) -> bool {
+        local end = *self.ends.get(group)
+        local start: usize = group == 0 ? 0 : *self.ends.get(group - 1)
+        if start == end { return false }
+        local hash = xxh64(text.cstr(), text.length(), 0)
+        for probe in 0 as u64..PROBES {
+            local bit = bitOf(hash, probe, end - start)
+            if (self.bytes.at(start + bit / 8) >> (bit & 7) as u8 & 1) == 0 { return false }
+        }
+        return true
+    }
+}
+
+@test fn aBloomForgetsNothing() {
+    local texts = Texts()
+    for i in 0..1000 { texts.addEntry(format("{}", i).asStr()) }
+    local bytes = String()
+    local ends = Vec<usize>()
+    ends.push(putBloom(&bytes, &texts))
+    ends.push(bytes.length())
+    local blooms = Blooms(bytes, ends)
+    for i in 0..1000 { assert!(blooms.mayContain(0, &format("{}", i))) }
+    local wrong = 0
+    for i in 1000..11000 { if blooms.mayContain(0, &format("{}", i)) { wrong++ } }
+    assert!(wrong < 200)
+    assert!(!blooms.mayContain(1, &String("1")))        // a group without a value
+}

@@ -16,8 +16,7 @@ from "sink" import Sink
 export { Query, Filter, parseQuery, parseFilters } from "query"
 
 /// Pieces that are read at the same time. More would help on S3 only, and each takes memory.
-const ABREAST = 8
-
+const ABREAST = 4
 
 /// The state of one query, on the stack of the fiber that runs it.
 class Scan {

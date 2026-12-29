@@ -15,8 +15,8 @@ from "objects" import Objects
 from "piece" import Piece, pieceOfPart, pieceOfSegment
 from "state" import Retired, RetiredEntries, SegmentInfo, State, numberName, randomName
 
-/// The journal moves into segments when it holds this much, this many parts, or something this old.
-const JOURNAL_BYTES: usize = 16777216
+/// The journal moves into segments when its parts take this much memory, or there are this many, or something is this old.
+const JOURNAL_BYTES: usize = 2097152
 const JOURNAL_PARTS: usize = 2000
 const JOURNAL_NANOS: i64 = 300 * SECOND
 /// So many segments of one day and about one size become one.
@@ -71,6 +71,9 @@ export class Upkeep {
         self.report("sweep", self.sweep(ctx))
     }
 
+    /// Moves the whole journal into segments, for a server that ends. What stays in the journal when this fails is found by the next start.
+    fn flush(self, ctx: *FiberContext) { self.report("flush", self.moveJournal(ctx, true)) }
+
     fn report(self, step: str, result: Result<bool, StoreError>) {
         switch result {
             case Result.Ok(done) { }
@@ -116,7 +119,7 @@ export class Upkeep {
     fn isDue(self, recents: *Vec<Recent>) -> bool {
         if recents.length() >= JOURNAL_PARTS || self.now() - recents.first().at >= JOURNAL_NANOS { return true }
         local bytes: usize = 0
-        for r in *recents { bytes += r.part.get().bytes.length() }
+        for r in *recents { bytes += r.part.get().size() }
         return bytes >= JOURNAL_BYTES
     }
 
@@ -266,12 +269,11 @@ fn streamsOf(recents: *Vec<Recent>) -> Vec<String> {
     return out
 }
 
-/// The size class of a segment: each is eight times the one before. The last one is not merged any more.
+/// The size class of a segment. The last one is not merged any more.
 fn classOf(bytes: u64) -> i32 {
     if bytes < 262144 { return 0 }
-    if bytes < 2097152 { return 1 }
-    if bytes < 16777216 { return 2 }
-    return 3
+    if bytes < 1048576 { return 1 }
+    return 2
 }
 
 /// The first `MERGE_COUNT` segments of one stream, day and size class; none when there are fewer of every kind.
@@ -279,7 +281,7 @@ fn mergeable(all: *Vec<SegmentInfo>) -> Vec<SegmentInfo> {
     local out = Vec<SegmentInfo>()
     for a, i in *all {
         local size = classOf(a.bytes)
-        if size == 3 { continue }
+        if size == 2 { continue }
         out.clear()
         for j in i..all.length() {
             local b = all.get(j)

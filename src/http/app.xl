@@ -6,7 +6,6 @@ from "../alert/index" import Alerts
 from "../auth/keys" import Admin, Grant, Scope, grantOf, scopeName, senderGrantOf, splitToken
 from "../auth/throttle" import Throttle
 from "../auth/users" import grantOfSession
-from "dashboard" import Dashboard
 from "../ingest/intake" import Rules
 from "../store/index" import Store, StoreError, describe
 
@@ -33,7 +32,6 @@ export class App {
     queryTimeoutMs: i64
     throttle: Throttle          // of the logins
     info: ServerInfo
-    dashboard: Dashboard
     alerts: *Alerts
 }
 

@@ -1,0 +1,59 @@
+// The values of one column in one group of rows. The writer holds only those that are there; a `Block` has one for each row.
+from "std" import String, Vec
+from "value" import ColumnType
+from "texts" import NO_ENTRY, Texts
+
+export enum Cells {
+    Ints(Vec<i64>)
+    Floats(Vec<f64>)
+    Bools(Vec<bool>)
+    Texts(Texts)
+}
+
+/// The values as what the caller knows them to be; another type panics.
+impl Cells {
+    fn ints(self: *Cells) -> *Vec<i64> { switch *self { case Cells.Ints(v) { return &v } default { panic("not an Int column") } } }
+    fn floats(self: *Cells) -> *Vec<f64> { switch *self { case Cells.Floats(v) { return &v } default { panic("not a Float column") } } }
+    fn bools(self: *Cells) -> *Vec<bool> { switch *self { case Cells.Bools(v) { return &v } default { panic("not a Bool column") } } }
+    fn texts(self: *Cells) -> *Texts { switch *self { case Cells.Texts(t) { return &t } default { panic("not a Text column") } } }
+
+    fn kind(self: *Cells) -> ColumnType {
+        switch *self {
+            case Cells.Ints { return ColumnType.Int }
+            case Cells.Floats { return ColumnType.Float }
+            case Cells.Bools { return ColumnType.Bool }
+            case Cells.Texts { return ColumnType.Text }
+        }
+    }
+
+    /// Gives every row of `present` a place.
+    fn spread(self: *Cells, present: *Vec<bool>) {
+        switch self.kind() {
+            case ColumnType.Int { *self.ints() = spread(self.ints(), present, 0 as i64) }
+            case ColumnType.Float { *self.floats() = spread(self.floats(), present, 0.0) }
+            case ColumnType.Bool { *self.bools() = spread(self.bools(), present, false) }
+            case ColumnType.Text { self.texts().rows = spread(&self.texts().rows, present, NO_ENTRY) }
+        }
+    }
+}
+
+export fn noCells(kind: ColumnType) -> Cells {
+    switch kind {
+        case ColumnType.Int { return Cells.Ints(Vec<i64>()) }
+        case ColumnType.Float { return Cells.Floats(Vec<f64>()) }
+        case ColumnType.Bool { return Cells.Bools(Vec<bool>()) }
+        case ColumnType.Text { return Cells.Texts(Texts()) }
+    }
+}
+
+/// `dense` with a place for every row of `present`; `filler` stands where there is no value.
+fn spread<T>(dense: *Vec<T>, present: *Vec<bool>, filler: T) -> Vec<T> {
+    local out = Vec<T>()
+    out.reserve(present.length())
+    local next: usize = 0
+    for here in present {
+        out.push(*here ? *dense.get(next) : filler)
+        if *here { next++ }
+    }
+    return out
+}

@@ -9,8 +9,8 @@ from "error" import StoreError
 from "objects" import Objects
 from "piece" import Piece, PieceReader, openPiece
 
-/// A segment ends when it has this many bytes.
-export const SEGMENT_BYTES: usize = 33554432
+/// A segment ends when it has this many bytes. It is built in memory, so this is most of what a merge takes.
+export const SEGMENT_BYTES: usize = 4194304
 
 /// A finished segment that is not stored yet.
 export class Merged {

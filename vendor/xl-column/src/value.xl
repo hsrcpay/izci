@@ -1,0 +1,147 @@
+// The types of columns, a single value, and the range of the values of a block.
+from "std" import String, Option, Vec, compare, assert
+from "std/math" import isNan
+from "texts" import Texts
+
+export enum ColumnType: u8 { Int, Float, Bool, Text }
+
+export enum Value {
+    Int(i64)
+    Float(f64)
+    Bool(bool)
+    Text(String)
+}
+
+/// Bounds of the values of a block. Those of numbers are values of the block; those of texts may be shortened, so `low` can be smaller
+/// and `high` larger than any text there.
+export struct Range { low: Value, high: Value }
+
+/// Below 0, 0 or above 0; `None` when the values have different types or one is NaN.
+export fn order(a: *Value, b: *Value) -> Option<i32> {
+    switch *a {
+        case Value.Int(x) { switch *b { case Value.Int(y) { return Option.Some(x < y ? -1 : x > y ? 1 : 0) } default { } } }
+        case Value.Float(x) {
+            switch *b {
+                case Value.Float(y) {
+                    if isNan(x) || isNan(y) { return Option.None }
+                    return Option.Some(x < y ? -1 : x > y ? 1 : 0)
+                }
+                default { }
+            }
+        }
+        case Value.Bool(x) { switch *b { case Value.Bool(y) { return Option.Some(x as i32 - y as i32) } default { } } }
+        case Value.Text(x) {
+            switch *b { case Value.Text(y) { return Option.Some(compare(x.asStr(), y.asStr())) } default { } }
+        }
+    }
+    return Option.None
+}
+
+/// False when no value of `range` can lie between `low` and `high`, both included; `None` leaves a side open. What cannot be compared
+/// is not ruled out.
+export fn overlaps(range: *Range, low: *Option<Value>, high: *Option<Value>) -> bool {
+    switch *low { case Option.Some(v) { if order(&range.high, &v).unwrapOr(0) < 0 { return false } } case Option.None { } }
+    switch *high { case Option.Some(v) { if order(&range.low, &v).unwrapOr(0) > 0 { return false } } case Option.None { } }
+    return true
+}
+
+@test fn rangesOverlapAtTheirEnds() {
+    local range = Range { low: Value.Int(3), high: Value.Int(7) }
+    local none: Option<Value> = Option.None
+    local at3: Option<Value> = Option.Some(Value.Int(3))
+    local at7: Option<Value> = Option.Some(Value.Int(7))
+    local at2: Option<Value> = Option.Some(Value.Int(2))
+    local at8: Option<Value> = Option.Some(Value.Int(8))
+    assert!(overlaps(&range, &none, &none))
+    assert!(overlaps(&range, &none, &at3) && overlaps(&range, &at7, &none) && overlaps(&range, &at2, &at8))
+    assert!(!overlaps(&range, &none, &at2) && !overlaps(&range, &at8, &none))
+    local text: Option<Value> = Option.Some(Value.Text(String("a")))
+    assert!(overlaps(&range, &text, &text))
+}
+
+export fn rangeOfInts(values: []i64) -> Option<Range> {
+    if values.len == 0 { return Option.None }
+    local low = values[0]
+    local high = low
+    for v in values {
+        if *v < low { low = *v }
+        if *v > high { high = *v }
+    }
+    return Option.Some(Range { low: Value.Int(low), high: Value.Int(high) })
+}
+
+/// NaN lies in no range and is passed over.
+export fn rangeOfFloats(values: []f64) -> Option<Range> {
+    local found = false
+    local low = 0.0
+    local high = 0.0
+    for v in values {
+        if isNan(*v) { continue }
+        if !found || *v < low { low = *v }
+        if !found || *v > high { high = *v }
+        found = true
+    }
+    if !found { return Option.None }
+    return Option.Some(Range { low: Value.Float(low), high: Value.Float(high) })
+}
+
+@test fn nanIsInNoRange() {
+    local zero = 0.0
+    local nan = zero / zero
+    local some: [f64; 3] = [nan, 2.0, -1.0]
+    local r = rangeOfFloats(some[..]).unwrap()
+    assert!(order(&r.low, &Value.Float(-1.0)).unwrap() == 0 && order(&r.high, &Value.Float(2.0)).unwrap() == 0)
+    assert!(rangeOfFloats(some[0..1]).isNone())
+}
+
+export fn rangeOfBools(values: []bool) -> Option<Range> {
+    if values.len == 0 { return Option.None }
+    local low = true
+    local high = false
+    for v in values {
+        low = low && *v
+        high = high || *v
+    }
+    return Option.Some(Range { low: Value.Bool(low), high: Value.Bool(high) })
+}
+
+const BOUND_BYTES = 32
+
+/// Bounds of at most 32 bytes. `None` when the largest text starts with 32 bytes 0xFF, because no short text is above it.
+export fn rangeOfTexts(texts: *Texts) -> Option<Range> {
+    local n = texts.entryCount()
+    if n == 0 { return Option.None }
+    local low: usize = 0
+    local high: usize = 0
+    for i in 1..n {
+        if compare(texts.entry(i), texts.entry(low)) < 0 { low = i }
+        if compare(texts.entry(i), texts.entry(high)) > 0 { high = i }
+    }
+    local top = shortenedUp(texts.entry(high))
+    if top.isNone() { return Option.None }
+    local least = texts.entry(low)
+    local bottom = String(least.len > BOUND_BYTES ? least[..BOUND_BYTES] : least)
+    return Option.Some(Range { low: Value.Text(bottom), high: Value.Text(top.unwrap()) })
+}
+
+/// `s` itself when it is short, else the least short text above everything that starts like `s`.
+fn shortenedUp(s: str) -> Option<String> {
+    if s.len <= BOUND_BYTES { return Option.Some(String(s)) }
+    local n: usize = BOUND_BYTES
+    while n > 0 && s[n - 1] == 0xFF { n-- }
+    if n == 0 { return Option.None }
+    local out = String(s[..n - 1])
+    out.push(s[n - 1] + 1)
+    return Option.Some(out)
+}
+
+@test fn longTextsGetShortBounds() {
+    local long = String(40, b'a')
+    local up = shortenedUp(long.asStr()).unwrap()
+    assert!(up.length() == 32 && up.at(31) == b'b' && compare(up.asStr(), long.asStr()) > 0)
+    assert!(shortenedUp("abc").unwrap().equals("abc"))
+    assert!(shortenedUp(String(33, 0xFF).asStr()).isNone())
+    local mixed = String("z")
+    mixed.append(&String(40, 0xFF))
+    assert!(shortenedUp(mixed.asStr()).unwrap().equals("{"))
+}

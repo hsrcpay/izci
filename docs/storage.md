@@ -26,13 +26,19 @@ that entry and takes the next one.
 
 Every 5 seconds one thread looks for work:
 
-- The journal moves into segments when it has 16 MiB, 2000 requests or something 5 minutes old.
-- 10 segments of about one size, of one stream and day, become one, up to 32 MiB.
+- The journal moves into segments when it takes 2 MiB of memory, has 2000 requests or something 5 minutes old.
+- 10 segments of about one size, of one stream and day, become one, up to about 4 MiB. A merge builds the segment in memory.
 - Segments whose last row is older than the retention leave the catalog.
 - What left the catalog is deleted after 2 minutes on a disk and after an hour on S3, because a query or another server may still read it.
 - Every 6 hours, segments that no catalog names and that are 3 hours old are deleted.
 
 A change writes the next catalog version, again only if it does not exist. The highest version counts.
+
+## At the end
+
+`SIGTERM` and `SIGINT` end the server: it takes no new connections, answers the requests it has (10 seconds at most), moves the journal
+into segments (10 seconds at most) and exits with 0. A platform that replaces the server should wait 30 seconds before it kills it. When
+the journal is not moved in time, nothing is lost: the next start reads it.
 
 ## After a crash
 
@@ -51,6 +57,12 @@ A server that checks [alerts](alerts.md) reads the others' journal entries befor
 
 The bucket must honour `If-None-Match: *` when several writers race. At its start the server lets 8 of them race and does not start
 unless exactly one wins. This finds a service that ignores the header; one that fails only now and then may pass.
+
+## Memory
+
+The server has a heap of its own (`src/memory.xl`) that gives free memory back to the system. With a few requests a second it takes 5 to
+10 MB; a merge, a large query and a login with a password (32 MiB for scrypt) take more for a moment. Footers of segments are kept up to
+1 MiB.
 
 ## Columns
 

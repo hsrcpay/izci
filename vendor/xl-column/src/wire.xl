@@ -1,0 +1,151 @@
+// Numbers and texts in the footer and at the start of blocks: variable-length numbers, and a reader that never leaves its bytes.
+from "std" import String, Vec, memcpy, putLe, assert
+from "bits" import Packer, packedSize, unpack, widthOf
+
+/// Seven bits in each byte, the lowest first; the high bit says that more follow.
+export fn putNumber(out: *String, v: u64) {
+    while v >= 0x80 {
+        out.push((v & 0x7F) as u8 | 0x80)
+        v = v >> 7
+    }
+    out.push(v as u8)
+}
+
+/// Small numbers of both signs stay short: 0, -1, 1, -2 become 0, 1, 2, 3.
+export fn putSigned(out: *String, v: i64) { putNumber(out, (v as u64) << 1 ^ (v >> 63) as u64) }
+
+export fn putText(out: *String, s: str) {
+    putNumber(out, s.len as u64)
+    out.append(s)
+}
+
+/// Reads from `data[at..end]`. After the first read that does not fit `ok` is false and every read gives 0 or nothing, so a caller
+/// checks once at the end.
+export struct Cursor { data: *String, at: usize, end: usize, ok: bool }
+impl Cursor {
+    static fn over(data: *String, start: usize, end: usize) -> Cursor {
+        return Cursor { data: data, at: start, end: end, ok: start <= end && end <= data.length() }
+    }
+
+    /// Passes over `n` bytes; the position of the first.
+    fn take(self: *Cursor, n: usize) -> usize {
+        if !self.ok || n > self.end - self.at {
+            self.ok = false
+            return 0
+        }
+        local start = self.at
+        self.at += n
+        return start
+    }
+
+    fn byte(self: *Cursor) -> u8 {
+        local start = self.take(1)
+        return self.ok ? self.data.ptr[start] : 0
+    }
+
+    /// `n` bytes (1 to 8) as a little-endian number.
+    fn fixed(self: *Cursor, n: usize) -> u64 {
+        local start = self.take(n)
+        local v: u64 = 0
+        if self.ok { for i in 0..n { v = v | self.data.ptr[start + i] as u64 << (i * 8) as u64 } }
+        return v
+    }
+
+    fn number(self: *Cursor) -> u64 {
+        local v: u64 = 0
+        for i in 0 as u64..10 {
+            local b = self.byte()
+            if i == 9 && b > 1 { self.ok = false }
+            v = v | (b & 0x7F) as u64 << (i * 7)
+            if b < 0x80 { return self.ok ? v : 0 }
+        }
+        self.ok = false
+        return 0
+    }
+
+    /// A number that must not be above `limit`.
+    fn numberUpTo(self: *Cursor, limit: u64) -> u64 {
+        local v = self.number()
+        if v <= limit { return v }
+        self.ok = false
+        return 0
+    }
+
+    fn signed(self: *Cursor) -> i64 {
+        local v = self.number()
+        return (v >> 1) as i64 ^ -((v & 1) as i64)
+    }
+
+    fn text(self: *Cursor) -> String {
+        local n = self.numberUpTo((self.end - self.at) as u64) as usize
+        local start = self.take(n)
+        return self.ok ? self.data.slice(start, n) : String()
+    }
+}
+
+@test fn numbersComeBack() {
+    local values: [u64; 6] = [0, 127, 128, 300, 0x7FFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF]
+    local out = String()
+    for v in values {
+        putNumber(&out, *v)
+        putSigned(&out, *v as i64)
+        putSigned(&out, -(*v as i64))
+    }
+    putText(&out, "end")
+    local c = Cursor.over(&out, 0, out.length())
+    for v in values { assert!(c.number() == *v && c.signed() == *v as i64 && c.signed() == -(*v as i64)) }
+    assert!(c.text().equals("end") && c.ok && c.at == c.end)
+}
+
+@test fn aCursorStopsAtItsEnd() {
+    local data = String("\x05ab")
+    local short = Cursor.over(&data, 0, 3)
+    assert!(short.text().length() == 0 && !short.ok && short.byte() == 0)
+    local endless = String(11, 0xFF)
+    local c = Cursor.over(&endless, 0, 11)
+    assert!(c.number() == 0 && !c.ok)
+    assert!(!Cursor.over(&data, 0, 4).ok)
+}
+
+/// Appends small numbers: the least one, the width of the rest, the rest packed.
+export fn putPacked(out: *String, values: []u32) {
+    local low: u32 = values.len == 0 ? 0 : 0xFFFFFFFF
+    local high: u32 = 0
+    for v in values {
+        if *v < low { low = *v }
+        if *v > high { high = *v }
+    }
+    local width = widthOf((high - low) as u64)
+    putNumber(out, low as u64)
+    out.push(width as u8)
+    local packer = Packer.to(out, width)
+    for v in values { packer.put((*v - low) as u64) }
+    packer.finish()
+}
+
+/// Appends `n` numbers written by `putPacked` to `values`; nothing when they are not there.
+export fn takePacked(c: *Cursor, n: usize, values: *Vec<u32>) {
+    local low = c.numberUpTo(0xFFFFFFFF) as u32
+    local width = c.byte() as u32
+    if width > 32 { c.ok = false }
+    local start = c.take(packedSize(n, width))
+    if !c.ok { return }
+    values.reserve(values.length() + n)
+    for i in 0..n { values.push(low + unpack(&c.data.ptr[start], i, width) as u32) }
+}
+
+@test fn packedNumbersComeBack() {
+    local values: [u32; 4] = [7, 0xFFFFFFFF, 8, 7]
+    for n in 0 as usize..=4 {
+        local out = String()
+        putPacked(&out, values[..n])
+        local back = Vec<u32>()
+        local c = Cursor.over(&out, 0, out.length())
+        takePacked(&c, n, &back)
+        assert!(c.ok && c.at == c.end && back.length() == n)
+        for v, i in back { assert!(*v == values[i]) }
+        local cut = Cursor.over(&out, 0, out.length() - 1)
+        takePacked(&cut, n, &back)
+        assert!(!cut.ok && back.length() == n)
+    }
+}

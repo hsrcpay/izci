@@ -1,0 +1,78 @@
+// Whole numbers in as many bits as the largest one needs. Little-endian, the first value in the lowest bits.
+from "std" import String, Vec, memcpy, assert
+
+/// Zero bytes behind packed values, so that a read of eight bytes stays inside.
+export const PADDING = 8
+
+/// How many bits `v` needs; 0 for 0.
+export fn widthOf(v: u64) -> u32 {
+    local n: u32 = 0
+    while v > 0 {
+        n++
+        v = v >> 1
+    }
+    return n
+}
+
+/// The bytes that `n` values of `width` bits take, with the padding.
+export fn packedSize(n: usize, width: u32) -> usize { return (n * width as usize + 7) / 8 + PADDING }
+
+/// Appends values of `width` bits (0 to 64) to a String. `finish` ends them.
+export struct Packer {
+    out: *String
+    width: u32
+    word: u64
+    used: u32           // bits of `word`, always below 64
+}
+impl Packer {
+    static fn to(out: *String, width: u32) -> Packer { return Packer { out: out, width: width, word: 0, used: 0 } }
+
+    /// `v` must fit into the width.
+    fn put(self: *Packer, v: u64) {
+        if self.width == 0 { return }
+        self.word = self.word | v << self.used as u64
+        self.used += self.width
+        if self.used < 64 { return }
+        self.flush(8)
+        self.used -= 64
+        self.word = self.used == 0 ? 0 : v >> (self.width - self.used) as u64
+    }
+
+    fn finish(self: *Packer) {
+        self.flush((self.used as usize + 7) / 8)
+        for i in 0..PADDING { self.out.push(0) }
+    }
+
+    fn flush(self: *Packer, bytes: usize) {
+        for i in 0 as usize..bytes { self.out.push((self.word >> (i * 8) as u64) as u8) }
+    }
+}
+
+/// Reads value `i` of the packed values at `p`. The caller has checked that they are there (`packedSize`).
+export fn unpack(p: *u8, i: usize, width: u32) -> u64 {
+    if width == 0 { return 0 }
+    local bit = i * width as usize
+    local shift = (bit & 7) as u32
+    local word: u64 = 0
+    memcpy(&word as *void, &p[bit >> 3] as *void, 8)        // every system of xlang is little-endian
+    word = word >> shift as u64
+    if shift + width > 64 { word = word | (p[(bit >> 3) + 8] as u64) << (64 - shift) as u64 }
+    return width == 64 ? word : word & (((1 as u64) << width as u64) - 1)
+}
+
+@test fn everyWidthComesBack() {
+    for width in 0 as u32..=64 {
+        local mask: u64 = width == 64 ? 0xFFFFFFFFFFFFFFFF : ((1 as u64) << width as u64) - 1
+        local out = String("..")
+        local packer = Packer.to(&out, width)
+        for i in 0 as u64..100 { packer.put(i * 0x9E3779B97F4A7C15 & mask) }
+        packer.finish()
+        assert!(out.length() == 2 + packedSize(100, width))
+        for i in 0 as u64..100 { assert!(unpack(&out.ptr[2], i as usize, width) == (i * 0x9E3779B97F4A7C15 & mask)) }
+    }
+}
+
+@test fn widthsAtTheLimits() {
+    assert!(widthOf(0) == 0 && widthOf(1) == 1 && widthOf(255) == 8 && widthOf(256) == 9)
+    assert!(widthOf(0xFFFFFFFFFFFFFFFF) == 64)
+}

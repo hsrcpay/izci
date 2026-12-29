@@ -8,11 +8,11 @@ from "objects" import Objects
 from "state" import SegmentInfo
 
 /// A segment up to this size is read with one request. On S3 a request takes longer than the bytes it saves.
-const WHOLE_BYTES: u64 = 4194304
+const WHOLE_BYTES: u64 = 2097152
 /// Larger segments are read in windows of this size, for the same reason: the blocks of a column lie next to each other.
-const WINDOW_BYTES: u64 = 1048576
+const WINDOW_BYTES: u64 = 524288
 /// Windows that are kept, about one for each column a query reads.
-const WINDOWS = 8
+const WINDOWS = 4
 
 struct Window { start: u64, data: String }
 

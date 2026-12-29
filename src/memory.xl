@@ -1,0 +1,271 @@
+// The heap of the program. That of the stdlib gives nothing below 8 MiB back to the system, so a server that once merged a few megabytes
+// keeps them for good. This one holds small blocks in spans and gives every span and every large block back when it is free, except for
+// a small stock that saves system calls.
+//
+// Each block has 16 bytes in front of it: what it is, and its span or its mapped length.
+from "std" import assert
+from "std/mem/mem" import Allocator, currentAllocator
+from "std/sys" import sysMap, sysUnmap, sysYield
+
+const HEADER: usize = 16
+const PAGE: usize = 4096
+/// Both are no value the heap of the stdlib writes there (0 to 255), so blocks it gave out before `useOwnHeap` are told apart.
+const SMALL: usize = 0x697a6301
+const LARGE: usize = 0x697a6302
+const SPAN_BYTES: usize = 65536
+const SPAN_HEAD: usize = 64
+/// Blocks up to this size, header included, stand in spans.
+const LARGEST_SMALL: usize = 8192
+/// Two sizes for each power of two: 32, 48, 64, 96 and so on to 8192.
+const CLASSES = 17
+/// The stock of free mappings.
+const STOCK_SLOTS = 32
+const STOCK_BYTES: usize = 1048576
+
+/// It stands at the start of its mapping, with its blocks behind it.
+struct Span {
+    previous: *Span         // of the spans of this class that have room
+    next: *Span
+    free: *u8               // blocks that came back; each one holds the next
+    used: usize             // blocks that are given out
+    fresh: usize            // offset of the first block that was never given out
+    class_: usize
+}
+
+struct State {
+    lock: u32
+    open: [*Span; CLASSES]
+    stock: [*u8; STOCK_SLOTS]
+    lengths: [usize; STOCK_SLOTS]
+    stocked: usize          // slots in use, the oldest first
+    stockBytes: usize
+}
+
+global state: State
+global before: Allocator           // the heap of the stdlib
+
+fn lock() { while __builtin_atomicCas(&state.lock, 0, 1, MemoryOrder.acquire) != 0 { sysYield() } }
+
+fn unlock() { __builtin_atomicStore(&state.lock, 0, MemoryOrder.release) }
+
+fn sizeOfClass(c: usize) -> usize { return c % 2 == 0 ? 32 as usize << (c / 2) : 48 as usize << (c / 2) }
+
+/// The smallest class for `bytes`, at most `LARGEST_SMALL`, header included.
+fn classFor(bytes: usize) -> usize {
+    local c: usize = 0
+    while sizeOfClass(c) < bytes { c++ }
+    return c
+}
+
+/// Removes slot `i` of the stock. The caller holds the lock.
+fn takeSlot(i: usize) -> *u8 {
+    local block: *u8 = state.stock[i]
+    state.stockBytes -= state.lengths[i]
+    state.stocked--
+    for j in i..state.stocked {
+        state.stock[j] = state.stock[j + 1]
+        state.lengths[j] = state.lengths[j + 1]
+    }
+    return block
+}
+
+/// A mapping of at least `length` bytes, whole pages, whose real length goes to `*got`; nil without memory. The caller holds the lock.
+fn mapPages(length: usize, got: *usize) -> *u8 {
+    local best = state.stocked
+    for i in 0..state.stocked {
+        local have = state.lengths[i]
+        if have < length || have - length > length / 4 { continue }
+        if best == state.stocked || have < state.lengths[best] { best = i }
+    }
+    if best < state.stocked {
+        *got = state.lengths[best]
+        return takeSlot(best)
+    }
+    *got = length
+    return sysMap(length) as *u8
+}
+
+/// Puts a mapping into the stock or gives it back to the system, and with it the oldest ones that make room. The caller holds the lock.
+fn unmapPages(block: *u8, length: usize) {
+    if length > STOCK_BYTES / 2 {
+        sysUnmap(block as *void, length)
+        return
+    }
+    while state.stocked == STOCK_SLOTS || state.stockBytes + length > STOCK_BYTES {
+        local old = state.lengths[0]
+        sysUnmap(takeSlot(0) as *void, old)
+    }
+    state.stock[state.stocked] = block
+    state.lengths[state.stocked] = length
+    state.stocked++
+    state.stockBytes += length
+}
+
+fn link(s: *Span) {
+    s.previous = nil
+    s.next = state.open[s.class_]
+    if s.next != nil { s.next.previous = s }
+    state.open[s.class_] = s
+}
+
+fn unlink(s: *Span) {
+    if s.next != nil { s.next.previous = s.previous }
+    if s.previous != nil { s.previous.next = s.next } else { state.open[s.class_] = s.next }
+}
+
+fn hasRoom(s: *Span) -> bool { return s.free != nil || s.fresh + sizeOfClass(s.class_) <= SPAN_BYTES }
+
+fn openSpan(c: usize) -> *Span {
+    local got: usize = 0
+    local s = mapPages(SPAN_BYTES, &got) as *Span
+    if s == nil { return nil }
+    // The stock may give a longer mapping. Its rest is not used, and the span goes back with this length.
+    if got > SPAN_BYTES { sysUnmap((s as usize + SPAN_BYTES) as *void, got - SPAN_BYTES) }
+    s.free = nil
+    s.used = 0
+    s.fresh = SPAN_HEAD
+    s.class_ = c
+    link(s)
+    return s
+}
+
+fn allocSmall(bytes: usize) -> *void {
+    local c = classFor(bytes)
+    lock()
+    defer unlock()
+    local s = state.open[c]
+    if s == nil { s = openSpan(c) }
+    if s == nil { return nil }
+    local block = s.free
+    if block != nil { s.free = *((block as usize + HEADER) as **u8) } else {
+        block = (s as usize + s.fresh) as *u8
+        s.fresh += sizeOfClass(c)
+    }
+    s.used++
+    if !hasRoom(s) { unlink(s) }
+    local words = block as *usize
+    words[0] = SMALL
+    words[1] = s as usize
+    return (block as usize + HEADER) as *void
+}
+
+fn freeSmall(block: *u8, s: *Span) {
+    lock()
+    defer unlock()
+    local wasFull = !hasRoom(s)
+    *((block as usize + HEADER) as **u8) = s.free
+    s.free = block
+    s.used--
+    if wasFull { link(s) }
+    if s.used > 0 { return }
+    unlink(s)
+    unmapPages(s as *u8, SPAN_BYTES)
+}
+
+fn allocLarge(bytes: usize) -> *void {
+    if bytes > ~(PAGE - 1) { return nil }
+    local got: usize = 0
+    lock()
+    local block = mapPages((bytes + PAGE - 1) / PAGE * PAGE, &got)
+    unlock()
+    if block == nil { return nil }
+    local words = block as *usize
+    words[0] = LARGE
+    words[1] = got
+    return (block as usize + HEADER) as *void
+}
+
+class Heap { }
+
+impl Allocator for Heap {
+    fn alloc(self, size: usize, align: usize) -> *void {
+        if align > HEADER { return before.alloc(size, align) }
+        if size > ~(0 as usize) - HEADER { return nil }
+        return size + HEADER <= LARGEST_SMALL ? allocSmall(size + HEADER) : allocLarge(size + HEADER)
+    }
+
+    fn free(self, p: *void) {
+        if p == nil { return }
+        local words = (p as usize - HEADER) as *usize
+        if words[0] == SMALL { freeSmall(words as *u8, words[1] as *Span) }
+        else if words[0] == LARGE {
+            lock()
+            unmapPages(words as *u8, words[1])
+            unlock()
+        } else { before.free(p) }
+    }
+}
+
+global heap: Heap
+
+/// Makes this the heap of the program. Call it before another thread runs; blocks from before stay valid.
+export fn useOwnHeap() {
+    before = currentAllocator
+    currentAllocator = heap
+    smallPagesOnly()
+}
+
+/// The system may otherwise back a mapping of a few KiB with a huge page of 2 MiB.
+fn smallPagesOnly() {
+    #if os == "linux"
+    #if arch == "x86_64"
+    syscall(157, 41, 1, 0, 0, 0)            // prctl(PR_SET_THP_DISABLE, 1); a kernel without it changes nothing
+    #elif arch == "arm64"
+    syscall(167, 41, 1, 0, 0, 0)
+    #endif
+    #endif
+}
+
+#if test
+from "std/thread/thread" import Thread, threadStart, threadJoin
+
+@test fn classesHoldWhatTheyAreFor() {
+    assert!(sizeOfClass(0) == 32 && sizeOfClass(1) == 48 && sizeOfClass(CLASSES - 1) == LARGEST_SMALL)
+    for n in 1 as usize..=LARGEST_SMALL {
+        local c = classFor(n)
+        assert!(sizeOfClass(c) >= n && (c == 0 || sizeOfClass(c - 1) < n))
+    }
+}
+
+/// Fills blocks of many sizes, frees them in another order and looks whether one was written by another.
+fn churn(arg: *void) {
+    local own = Heap()
+    local blocks: [*u8; 64] = [nil; 64]
+    local sizes: [usize; 64] = [0; 64]
+    local x = arg as usize * 7919 + 1
+    for round in 0..20000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        local i = x / 64 % 64
+        if blocks[i] != nil {
+            for at in [0 as usize, sizes[i] / 2, sizes[i] - 1] { assert!(blocks[i][*at] == i as u8 ^ arg as usize as u8) }
+            own.free(blocks[i] as *void)
+        }
+        local n = x / 4096 % 100 == 0 ? x % 300000 + 1 : x % 9000 + 1
+        blocks[i] = own.alloc(n, 16) as *u8
+        sizes[i] = n
+        assert!(blocks[i] as usize % 16 == 0)
+        for at in [0 as usize, n / 2, n - 1] { blocks[i][*at] = i as u8 ^ arg as usize as u8 }
+    }
+    for i in 0..64 { own.free(blocks[i] as *void) }
+}
+
+@test fn threadsShareTheHeapAndEverythingGoesBack() {
+    before = currentAllocator
+    local threads: [Thread; 4]
+    for i in 0..4 { threads[i] = threadStart(churn, (i + 1) as usize as *void) }
+    for i in 0..4 { threadJoin(threads[i]) }
+    for c in 0..CLASSES { assert!(state.open[c] == nil) }
+    assert!(state.stockBytes <= STOCK_BYTES && state.stocked <= STOCK_SLOTS)
+}
+
+@test fn blocksOfTheOtherHeapAreItsOwn() {
+    before = currentAllocator
+    local own = Heap()
+    own.free(before.alloc(100, 16))
+    local wide = own.alloc(100, 64)
+    assert!(wide as usize % 64 == 0)
+    own.free(wide)
+    own.free(nil)
+    assert!(own.alloc(~(0 as usize), 16) == nil && own.alloc(~(0 as usize) - 100, 16) == nil)
+}
+#endif

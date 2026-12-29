@@ -1,77 +1,55 @@
 // The dashboard: the files of the built web page, which are part of the program. ui/ has their source.
-from "std" import String, Vec, Option, Result, base64Decode
-from "std/compress/gzip" import gunzip
+from "std" import String, Option, Result, base64Decode
+from "github.com/hasirciogluhq/xl-compress" import gunzip
 from "github.com/hasirciogluhq/xl-web" import Request, Response, bytes, problem, respond
-from "../dashboard/assets" import ASSETS, CONTENT_POLICY
+from "../dashboard/assets" import ASSETS, Asset, CONTENT_POLICY
 
 /// Every page of the dashboard is this one file; the page decides what to show.
 const SHELL = "_shell.html"
 /// Larger than any of the files when unpacked.
 const LARGEST = 16777216
 
-class File {
-    path: str
-    mediaType: str
-    plain: String
-    packed: String          // gzip of `plain`; empty for what does not get smaller
-
-    fn init(self) { }
+/// The bytes of a file as they are in the program: gzip when `a.gzipped`. They are made for each request, because browsers keep the files
+/// and a copy here would stay in memory for nobody.
+fn storedBytes(a: *Asset) -> String {
+    local data = String()
+    data.reserve(a.base64.len)
+    local n = base64Decode(a.base64.ptr, a.base64.len, data.ptr)
+    if n < 0 { panic("dashboard: a file is damaged") }
+    data.len = n as usize
+    return data
 }
 
-export class Dashboard {
-    files: Vec<File>
-
-    fn init(self) { self.files = Vec<File>() }
-}
-
-/// Unpacks the files once, at the start.
-export fn loadDashboard() -> Dashboard {
-    local out = Dashboard()
-    for a in ASSETS {
-        local f = File()
-        f.path = a.path
-        f.mediaType = a.mediaType
-        local data = String()
-        data.reserve(a.base64.len)
-        local n = base64Decode(a.base64.ptr, a.base64.len, data.ptr)
-        if n < 0 { panic("dashboard: a file is damaged") }
-        data.len = n as usize
-        if a.gzipped {
-            switch gunzip(&data, LARGEST) {
-                case Result.Ok(plain) { f.plain = plain }
-                case Result.Err(_) { panic("dashboard: a file is damaged") }
-            }
-            f.packed = data
-        } else {
-            f.plain = data
-            f.packed = String()
-        }
-        out.files.push(f)
+fn plainBytes(a: *Asset) -> String {
+    local data = storedBytes(a)
+    if !a.gzipped { return data }
+    switch gunzip(&data, LARGEST) {
+        case Result.Ok(plain) { return plain }
+        case Result.Err(_) { panic("dashboard: a file is damaged") }
     }
-    return out
 }
 
-fn find(d: *Dashboard, path: str) -> Option<*File> {
-    for f in d.files { if f.path == path { return Option.Some(f) } }
+fn find(path: str) -> Option<*Asset> {
+    for a in ASSETS { if a.path == path { return Option.Some(a) } }
     return Option.None
 }
 
 /// The answer to `GET` for a path that no other route has. A path without a file is a page of the dashboard, which the page sorts out.
-export fn dashboardFile(d: *Dashboard, req: *Request) -> Response {
+export fn dashboardFile(req: *Request) -> Response {
     local path = req.path()
     if path.len > 0 { path = path[1..] }
     local whole = String(path)
     if path == "api" || whole.startsWith("api/") || whole.startsWith("v1/") { return respond(problem(404, "no such route")) }
-    local found = find(d, path)
+    local found = find(path)
     if found.isNone() {
         if whole.startsWith("assets/") { return respond(problem(404, "no such file")) }
-        found = find(d, SHELL)
+        found = find(SHELL)
     }
     local f = found.unwrap()
-    local packed = f.packed.length() > 0 && String(req.header("Accept-Encoding")).contains("gzip")
-    local r = bytes(200, f.mediaType, packed ? f.packed.clone() : f.plain.clone())
+    local packed = f.gzipped && String(req.header("Accept-Encoding")).contains("gzip")
+    local r = bytes(200, f.mediaType, packed ? storedBytes(f) : plainBytes(f))
     if packed { r.headers.set("Content-Encoding", "gzip") }
-    if f.packed.length() > 0 { r.headers.set("Vary", "Accept-Encoding") }
+    if f.gzipped { r.headers.set("Vary", "Accept-Encoding") }
     // Built files have a hash of their content in the name.
     r.headers.set("Cache-Control", f.path == SHELL || found.isNone() ? "no-cache" : "public, max-age=31536000, immutable")
     if f.path == SHELL { r.headers.set("Content-Security-Policy", CONTENT_POLICY) }
@@ -82,8 +60,7 @@ export fn dashboardFile(d: *Dashboard, req: *Request) -> Response {
 from "std" import assert
 
 @test fn theBuiltDashboardUnpacks() {
-    local d = loadDashboard()
-    local shell = find(&d, SHELL).unwrap()
-    assert!(shell.plain.contains("<html") && shell.packed.length() > 0 && find(&d, "nothing").isNone())
+    for a in ASSETS { assert!(plainBytes(a).length() > 0) }
+    assert!(plainBytes(find(SHELL).unwrap()).contains("<html") && find("nothing").isNone())
 }
 #endif

@@ -1,0 +1,89 @@
+// The texts of a block: each distinct text once, and for each row which one it has.
+from "std" import String, Vec, assert, xxh64
+
+/// The entry of a row without a value.
+export const NO_ENTRY: u32 = 0xFFFFFFFF
+
+export class Texts {
+    bytes: String           // the entries, one behind the other
+    ends: Vec<u32>          // where entry i ends in `bytes`
+    rows: Vec<u32>          // the entry of row i
+
+    fn init(self) {
+        self.bytes = String()
+        self.ends = Vec<u32>()
+        self.rows = Vec<u32>()
+    }
+
+    fn entryCount(self) -> usize { return self.ends.length() }
+
+    /// A view, because filters compare every entry; it lives as long as this object is not changed.
+    fn entry(self, i: usize) -> str {
+        local start: usize = i == 0 ? 0 : *self.ends.get(i - 1) as usize
+        return self.bytes.asStr()[start..*self.ends.get(i) as usize]
+    }
+
+    fn addEntry(self, s: str) {
+        self.bytes.append(s)
+        self.ends.push(self.bytes.length() as u32)      // the writer closes a group long before 4 GiB
+    }
+}
+
+/// Finds the entry of a text while a block is filled.
+export class Lookup {
+    slots: Vec<u32>         // entry + 1, 0: free; the length is a power of two
+    hashes: Vec<u64>        // of entry i
+
+    fn init(self) {
+        self.slots = Vec<u32>()
+        self.hashes = Vec<u64>()
+    }
+
+    /// Adds a row with the text `s`, and an entry when it is a new one. True for a new one.
+    fn add(self, texts: *Texts, s: str) -> bool {
+        if (self.hashes.length() + 1) * 2 > self.slots.length() { self.grow() }
+        local hash = xxh64(s.ptr, s.len, 0)
+        local mask = self.slots.length() - 1
+        local at = hash as usize & mask
+        while *self.slots.get(at) != 0 {
+            local entry = *self.slots.get(at) - 1
+            if *self.hashes.get(entry as usize) == hash && texts.entry(entry as usize) == s {
+                texts.rows.push(entry)
+                return false
+            }
+            at = (at + 1) & mask
+        }
+        local fresh = texts.entryCount() as u32
+        self.slots.set(at, fresh + 1)
+        self.hashes.push(hash)
+        texts.addEntry(s)
+        texts.rows.push(fresh)
+        return true
+    }
+
+    fn grow(self) {
+        local size: usize = self.slots.length() == 0 ? 16 : self.slots.length() * 2
+        self.slots.clear()
+        self.slots.reserve(size)
+        for i in 0..size { self.slots.push(0) }
+        for hash, entry in self.hashes {
+            local at = *hash as usize & (size - 1)
+            while *self.slots.get(at) != 0 { at = (at + 1) & (size - 1) }
+            self.slots.set(at, entry as u32 + 1)
+        }
+    }
+}
+
+@test fn equalTextsShareAnEntry() {
+    local texts = Texts()
+    local lookup = Lookup()
+    for round in 0..2 {
+        for i in 0..100 {
+            local s = String(i as usize, b'x')
+            assert!(lookup.add(&texts, s.asStr()) == (round == 0))
+        }
+    }
+    assert!(texts.entryCount() == 100 && texts.rows.length() == 200)
+    assert!(texts.entry(0).len == 0 && texts.entry(99).len == 99)
+    assert!(*texts.rows.get(142) == 42)
+}

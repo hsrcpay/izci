@@ -8,9 +8,9 @@ COPY ui/ ./
 RUN mkdir -p ../src && bun run build
 
 FROM ubuntu:24.04 AS build
-ARG XL_VERSION=v1.0.0-rc.15
-ARG XLC_VERSION=v1.0.0-rc.22
-ARG STD_VERSION=v1.13.0
+ARG XL_VERSION=v1.0.0-rc.17
+ARG XLC_VERSION=v1.0.0-rc.32
+ARG STD_VERSION=v2.3.4
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git
 # Every archive is checked against the checksums of its release.
 RUN set -eu; \
@@ -35,10 +35,11 @@ RUN set -eu; \
 ENV PATH=/opt/xlang/bin:$PATH XLC=/opt/xlang/bin/xlc XLANG_STD=/opt/xlang/std
 WORKDIR /src
 COPY xlang.toml xlang.lock ./
+COPY vendor/ vendor/
 RUN xl pkg install
 COPY src/ src/
 COPY --from=ui /src/src/dashboard/ src/dashboard/
-RUN mkdir /out && xl build -O2 -o /out/izci src/main.xl
+RUN mkdir /out && xl build -O3 -o /out/izci src/main.xl
 
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*

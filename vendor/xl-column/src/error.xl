@@ -1,0 +1,22 @@
+// Why a segment could not be read.
+from "std" import String, format
+
+export enum ColumnError {
+    /// The source gave no data, with its own text.
+    Unreadable(String)
+    /// The bytes are not a segment, or the end of the segment is missing.
+    NotASegment
+    /// A newer version of the format, or a compression this version does not know.
+    Unsupported(String)
+    /// A checksum or a size does not fit; the text says where.
+    Corrupt(String)
+}
+
+export fn describe(e: *ColumnError) -> String {
+    switch *e {
+        case ColumnError.Unreadable(cause) { return format("cannot read the segment: {}", &cause) }
+        case ColumnError.NotASegment { return String("not a segment") }
+        case ColumnError.Unsupported(what) { return format("not supported: {}", &what) }
+        case ColumnError.Corrupt(place) { return format("corrupt segment: {}", &place) }
+    }
+}

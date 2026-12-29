@@ -2,12 +2,12 @@
 // here; nothing in this file waits for a disk or a network.
 from "std" import String, Vec, Arc, Mutex, Option, HashMap, arcOf, mutexLock, mutexUnlock, assert
 from "github.com/hasirciogluhq/xl-column" import Segment
-from "journal" import Part
+from "journal" import Part, footerSize
 from "piece" import Piece, pieceOfPart, pieceOfSegment
 from "state" import SegmentInfo, State, emptyState
 
-/// More footers than this are not kept.
-const MAX_FOOTERS = 4096
+/// The footers that are kept take about this much memory together.
+const FOOTER_BYTES: usize = 1048576
 
 export struct Recent {
     entry: u64          // the number of its journal entry
@@ -40,6 +40,7 @@ export class Facts {
     waitingBytes: usize                         // of parts on their way into the journal
     lastEntry: u64
     footers: HashMap<String, Arc<Segment>>      // by the name of the segment
+    footerBytes: usize
 
     fn init(self) {
         self.current = arcOf(emptyState())
@@ -64,7 +65,7 @@ export class Facts {
         self.recent.retain(|r: *Recent| r.entry >= start)
         self.recentBytes = 0
         for r in self.recent { self.recentBytes += r.part.get().size() }
-        self.footers.clear()
+        self.forgetFooters()
     }
 
     /// Adds the parts of a journal entry, unless their rows are in segments already.
@@ -162,7 +163,16 @@ export class Facts {
     fn keepFooter(self, name: *String, footer: Arc<Segment>) {
         mutexLock(&self.lock)
         defer mutexUnlock(&self.lock)
-        if self.footers.length() < MAX_FOOTERS { self.footers.put(name.clone(), footer) }
+        local bytes = footerSize(footer.get())
+        if bytes > FOOTER_BYTES || self.footers.containsKey(name.clone()) { return }
+        if self.footerBytes + bytes > FOOTER_BYTES { self.forgetFooters() }
+        self.footerBytes += bytes
+        self.footers.put(name.clone(), footer)
+    }
+
+    fn forgetFooters(self) {
+        self.footers.clear()
+        self.footerBytes = 0
     }
 }
 

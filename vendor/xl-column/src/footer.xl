@@ -1,0 +1,260 @@
+// The end of a segment: which columns it has, where their blocks are and what is known about them without reading them.
+//
+//   file    := head  blocks of column 0, 1, ...  filters of column 0, 1, ...  footer  tail
+//   head    := "XLCS" version(u32)
+//   tail    := size of the footer(u32)  CRC-32C of the footer(u32)  version(u32)  "XLCS"
+from "std" import String, Vec, Option, Result, crc32c, putLe, format, assert
+from "block" import BlockInfo, Codec, Encoding, emptyInfo
+from "error" import ColumnError
+from "value" import ColumnType, Range, Value
+from "wire" import Cursor, putNumber, putSigned, putText
+
+const MAGIC = "XLCS"
+const VERSION: u32 = 1
+export const HEAD_BYTES = 8
+export const TAIL_BYTES = 16
+
+/// Rows of a group at most. It bounds the memory that a few bytes of a hostile file can ask for.
+export const MAX_GROUP_ROWS = 1048576
+
+/// A column and its blocks, one for each group.
+export struct ColumnInfo {
+    name: String
+    kind: ColumnType
+    offset: u64             // of its first block; the others follow without a gap
+    blocks: Vec<BlockInfo>
+    hasBloom: bool
+    bloomOffset: u64
+    bloomCrc: u32
+}
+
+export struct Footer {
+    groups: Vec<usize>      // the rows of each
+    columns: Vec<ColumnInfo>
+}
+
+export fn putHead(out: *String) {
+    out.append(MAGIC)
+    putLe(out, VERSION as u64, 4)
+}
+
+/// Appends footer and tail.
+export fn putFooter(out: *String, footer: *Footer) {
+    local start = out.length()
+    putNumber(out, footer.groups.length() as u64)
+    for rows in footer.groups { putNumber(out, *rows as u64) }
+    putNumber(out, footer.columns.length() as u64)
+    for column in footer.columns {
+        putText(out, column.name.asStr())
+        out.push(column.kind as u8)
+        putNumber(out, column.offset)
+        out.push(column.hasBloom as u8)
+        if column.hasBloom {
+            putNumber(out, column.bloomOffset)
+            putLe(out, column.bloomCrc as u64, 4)
+        }
+        for block, group in column.blocks { putInfo(out, block, *footer.groups.get(group), column.hasBloom) }
+    }
+    local size = out.length() - start
+    local crc = crc32c(&out.ptr[start], size)
+    putLe(out, size as u64, 4)
+    putLe(out, crc as u64, 4)
+    putLe(out, VERSION as u64, 4)
+    out.append(MAGIC)
+}
+
+fn putInfo(out: *String, info: *BlockInfo, rows: usize, hasBloom: bool) {
+    putNumber(out, info.nulls as u64)
+    if info.nulls == rows { return }
+    putNumber(out, info.stored as u64)
+    putNumber(out, info.raw as u64)
+    out.push(info.encoding as u8)
+    out.push(info.codec as u8)
+    putLe(out, info.crc as u64, 4)
+    out.push(info.range.isSome() as u8)
+    switch info.range { case Option.Some(range) { putRange(out, &range) } case Option.None { } }
+    if hasBloom { putNumber(out, info.bloom as u64) }
+}
+
+fn putRange(out: *String, range: *Range) {
+    putValue(out, &range.low)
+    putValue(out, &range.high)
+}
+
+fn putValue(out: *String, value: *Value) {
+    switch *value {
+        case Value.Int(v) { putSigned(out, v) }
+        case Value.Float(v) {
+            local copy = v
+            putLe(out, *(&copy as *u64), 8)
+        }
+        case Value.Bool(v) { out.push(v as u8) }
+        case Value.Text(v) { putText(out, v.asStr()) }
+    }
+}
+
+/// The size and the checksum of the footer, from the last `TAIL_BYTES` of a segment.
+export fn parseTail(tail: *String) -> Result<(usize, u32), ColumnError> {
+    if tail.length() != TAIL_BYTES || !tail.endsWith(MAGIC) { return Result.Err(ColumnError.NotASegment) }
+    local c = Cursor.over(tail, 0, TAIL_BYTES)
+    local size = c.fixed(4) as usize
+    local crc = c.fixed(4) as u32
+    local version = c.fixed(4) as u32
+    if version != VERSION { return Result.Err(ColumnError.Unsupported(format("version {} of the format", version))) }
+    return Result.Ok((size, crc))
+}
+
+/// Reads a footer whose checksum was tested. `dataEnd` is where it starts in the segment; every block must lie before it.
+export fn parseFooter(bytes: *String, dataEnd: u64) -> Result<Footer, ColumnError> {
+    local c = Cursor.over(bytes, 0, bytes.length())
+    local footer = Footer { groups: Vec<usize>(), columns: Vec<ColumnInfo>() }
+    // Every group and every column takes a byte or more, so a wrong count ends with the bytes.
+    local groups = c.numberUpTo(bytes.length() as u64)
+    for i in 0 as u64..groups {
+        local rows = c.numberUpTo(MAX_GROUP_ROWS)
+        if rows == 0 { c.ok = false }
+        footer.groups.push(rows as usize)
+    }
+    local columns = c.numberUpTo(bytes.length() as u64)
+    for i in 0 as u64..columns {
+        if !c.ok { break }
+        local name = c.text()
+        local kind = takeKind(&c)
+        local offset = c.numberUpTo(dataEnd)
+        local hasBloom = c.numberUpTo(1) == 1
+        local bloomOffset = hasBloom ? c.numberUpTo(dataEnd) : 0
+        local bloomCrc = hasBloom ? c.fixed(4) as u32 : 0
+        local blocks = Vec<BlockInfo>()
+        local blockBytes: u64 = 0
+        local bloomBytes: u64 = 0
+        for rows in footer.groups {
+            if !c.ok { break }
+            local info = takeInfo(&c, *rows, kind, hasBloom)?
+            blockBytes += info.stored as u64
+            bloomBytes += info.bloom as u64
+            blocks.push(info)
+        }
+        if blockBytes > dataEnd - offset || bloomBytes > dataEnd - bloomOffset { c.ok = false }
+        footer.columns.push(ColumnInfo {
+            name: name, kind: kind, offset: offset, blocks: blocks, hasBloom: hasBloom, bloomOffset: bloomOffset, bloomCrc: bloomCrc
+        })
+    }
+    if !c.ok || c.at != c.end { return Result.Err(ColumnError.Corrupt(String("footer"))) }
+    return Result.Ok(footer)
+}
+
+fn takeKind(c: *Cursor) -> ColumnType {
+    switch c.byte() {
+        case 0 { return ColumnType.Int }
+        case 1 { return ColumnType.Float }
+        case 2 { return ColumnType.Bool }
+        case 3 { return ColumnType.Text }
+        default {
+            c.ok = false
+            return ColumnType.Int
+        }
+    }
+}
+
+fn takeInfo(c: *Cursor, rows: usize, kind: ColumnType, hasBloom: bool) -> Result<BlockInfo, ColumnError> {
+    local info = emptyInfo(c.numberUpTo(rows as u64) as usize)
+    if info.nulls == rows || !c.ok { return Result.Ok(info) }
+    info.stored = c.numberUpTo(0xFFFFFFFF) as usize
+    info.raw = c.numberUpTo(0xFFFFFFFF) as usize
+    info.encoding = takeEncoding(c, kind)
+    local codec = c.byte()
+    switch codec {
+        case 0 { info.codec = Codec.Plain }
+        case 1 { info.codec = Codec.Deflate }
+        default { return Result.Err(ColumnError.Unsupported(format("compression {}", codec))) }
+    }
+    info.crc = c.fixed(4) as u32
+    if c.numberUpTo(1) == 1 {
+        local low = takeValue(c, kind)
+        info.range = Option.Some(Range { low: low, high: takeValue(c, kind) })
+    }
+    if hasBloom { info.bloom = c.numberUpTo(0xFFFFFFFF) as usize }
+    return Result.Ok(info)
+}
+
+/// Only an encoding of the type of the column counts.
+fn takeEncoding(c: *Cursor, kind: ColumnType) -> Encoding {
+    local number = c.byte()
+    switch kind {
+        case ColumnType.Int {
+            if number == 1 { return Encoding.IntOffsets }
+            if number == 2 { return Encoding.IntDeltas }
+        }
+        case ColumnType.Float { if number == 3 { return Encoding.FloatPlanes } }
+        case ColumnType.Bool { if number == 4 { return Encoding.BoolBits } }
+        case ColumnType.Text {
+            if number == 5 { return Encoding.TextPlain }
+            if number == 6 { return Encoding.TextDictionary }
+        }
+    }
+    c.ok = false
+    return Encoding.IntOffsets
+}
+
+fn takeValue(c: *Cursor, kind: ColumnType) -> Value {
+    switch kind {
+        case ColumnType.Int { return Value.Int(c.signed()) }
+        case ColumnType.Float {
+            local bits = c.fixed(8)
+            return Value.Float(*(&bits as *f64))
+        }
+        case ColumnType.Bool { return Value.Bool(c.byte() != 0) }
+        case ColumnType.Text { return Value.Text(c.text()) }
+    }
+}
+
+// An ordinary build checks tests too, so those that need these helpers stand here with them.
+#if test
+fn sample() -> Footer {
+    local footer = Footer { groups: Vec<usize>(), columns: Vec<ColumnInfo>() }
+    footer.groups.push(10)
+    footer.groups.push(3)
+    local blocks = Vec<BlockInfo>()
+    blocks.push(BlockInfo {
+        nulls: 2, stored: 30, raw: 50, encoding: Encoding.TextPlain, codec: Codec.Deflate, crc: 0xDEADBEEF,
+        range: Option.Some(Range { low: Value.Text(String("a")), high: Value.Text(String("b")) }), bloom: 10
+    })
+    blocks.push(emptyInfo(3))
+    footer.columns.push(ColumnInfo {
+        name: String("trace_id"), kind: ColumnType.Text, offset: 8, blocks: blocks, hasBloom: true, bloomOffset: 38, bloomCrc: 7
+    })
+    return footer
+}
+
+@test fn aFooterComesBack() {
+    local out = String()
+    putFooter(&out, &sample())
+    local tail = parseTail(&out.slice(out.length() - TAIL_BYTES, TAIL_BYTES)).unwrap()
+    assert!(tail.0 == out.length() - TAIL_BYTES && tail.1 == crc32c(out.cstr(), tail.0))
+    local footer = parseFooter(&out.slice(0, tail.0), 48).unwrap()
+    local column = footer.columns.get(0)
+    assert!(footer.groups.length() == 2 && column.name.equals("trace_id") && column.bloomOffset == 38 && column.bloomCrc == 7)
+    assert!(column.blocks.get(0).crc == 0xDEADBEEF && column.blocks.get(0).bloom == 10 && column.blocks.get(1).nulls == 3)
+}
+
+@test fn blocksOutsideTheDataAreRefused() {
+    local out = String()
+    putFooter(&out, &sample())
+    local bytes = out.slice(0, out.length() - TAIL_BYTES)
+    assert!(parseFooter(&bytes, 48).isOk() && parseFooter(&bytes, 47).isErr())
+}
+
+@test fn aBrokenFooterIsRefused() {
+    local out = String()
+    putFooter(&out, &sample())
+    local bytes = out.slice(0, out.length() - TAIL_BYTES)
+    for i in 0..bytes.length() {
+        assert!(parseFooter(&bytes.slice(0, i), 48).isErr())
+        for bit in 0 as u8..8 {
+            local bent = bytes.clone()
+            bent.ptr[i] = bent.ptr[i] ^ 1 << bit
+            parseFooter(&bent, 48).isOk()       // a changed name is still a footer: it only must not panic
+        }
+    }
+}
+#endif

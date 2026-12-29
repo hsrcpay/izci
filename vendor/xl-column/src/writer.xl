@@ -1,0 +1,229 @@
+// Builds a segment row by row. A full group of rows becomes one block for each column; `finish` puts the blocks of each column together.
+from "std" import String, Vec, Option, crc32c, assert
+from "block" import Block, BlockInfo, emptyInfo, encodeBlock
+from "bloom" import putBloom
+from "cells" import Cells, noCells
+from "footer" import ColumnInfo, Footer, MAX_GROUP_ROWS, putFooter, putHead
+from "texts" import Lookup
+from "value" import ColumnType
+
+const GROUP_ROWS = 8192
+const GROUP_BYTES = 8388608         // 8 MiB
+const MAX_BYTES = 1073741824        // 1 GiB, for a text and for a group: sizes in a block have 32 bits
+const DEFLATE_LEVEL = 6
+
+/// A column while it is filled.
+class Draft {
+    name: String
+    kind: ColumnType
+    hasBloom: bool
+    cells: Cells                // the values of the open group
+    present: Vec<bool>          // which of its rows have one; rows at the end may be missing here
+    lookup: Lookup              // for texts only
+    bytes: String               // the finished blocks
+    blooms: String
+    blocks: Vec<BlockInfo>
+
+    fn init(self, name: String, kind: ColumnType, hasBloom: bool) {
+        self.name = name
+        self.kind = kind
+        self.hasBloom = hasBloom
+        self.cells = noCells(kind)
+        self.present = Vec<bool>()
+        self.lookup = Lookup()
+        self.bytes = String()
+        self.blooms = String()
+        self.blocks = Vec<BlockInfo>()
+    }
+
+    fn fillTo(self, rows: usize) { while self.present.length() < rows { self.present.push(false) } }
+
+    fn close(self, rows: usize, level: i32) {
+        self.fillTo(rows)
+        local info = encodeBlock(&self.bytes, &self.cells, &self.present, level)
+        if self.hasBloom && info.nulls < rows { info.bloom = putBloom(&self.blooms, self.cells.texts()) }
+        self.blocks.push(info)
+        self.cells = noCells(self.kind)
+        self.lookup = Lookup()
+        self.present.clear()
+    }
+}
+
+/// Builds one segment in memory. Name the columns with `column`, set the values of a row, call `endRow`, and at last `finish`.
+/// Rows stay in the order they are given in; sorted by time they are smaller, and a time range then needs few blocks.
+export class SegmentWriter {
+    /// A group ends with this many rows (at most 1,048,576) or with this many bytes of values, whichever comes first.
+    groupRows: usize
+    groupBytes: usize
+    /// 1 (fast) to 9 (small); 0 does not compress.
+    level: i32
+    drafts: Vec<Draft>
+    groups: Vec<usize>          // the rows of the finished ones
+    openRows: usize
+    openBytes: usize
+    closedRows: usize
+
+    fn init(self) {
+        self.groupRows = GROUP_ROWS
+        self.groupBytes = GROUP_BYTES
+        self.level = DEFLATE_LEVEL
+        self.drafts = Vec<Draft>()
+        self.groups = Vec<usize>()
+        self.openRows = 0
+        self.openBytes = 0
+        self.closedRows = 0
+    }
+
+    /// The number of the column with this name and type, which is made when there is none. Rows before it have no value there. One name
+    /// can have a column for each type. Costs a walk over the columns: keep the number.
+    fn column(self, name: *String, kind: ColumnType) -> usize {
+        for draft, i in self.drafts { if draft.kind == kind && draft.name.equals(name) { return i } }
+        local draft = Draft(name.clone(), kind, false)
+        for rows in self.groups { draft.blocks.push(emptyInfo(*rows)) }
+        self.drafts.push(draft)
+        return self.drafts.length() - 1
+    }
+
+    /// A Text column with a bloom filter in every group, for ids that queries look up. Ask for it before the first `endRow`: a column
+    /// that has finished groups already stays as it is.
+    fn idColumn(self, name: *String) -> usize {
+        local at = self.column(name, ColumnType.Text)
+        if self.drafts.get(at).bytes.length() == 0 { self.drafts.get(at).hasBloom = true }
+        return at
+    }
+
+    /// Sets a value of the open row. False, with nothing stored, when the row has one in this column already. All of them panic when
+    /// the column has another type.
+    fn setInt(self, column: usize, v: i64) -> bool {
+        local draft = self.drafts.get(column)
+        local values = draft.cells.ints()
+        if !self.claim(draft, 8) { return false }
+        values.push(v)
+        return true
+    }
+
+    fn setFloat(self, column: usize, v: f64) -> bool {
+        local draft = self.drafts.get(column)
+        local values = draft.cells.floats()
+        if !self.claim(draft, 8) { return false }
+        values.push(v)
+        return true
+    }
+
+    fn setBool(self, column: usize, v: bool) -> bool {
+        local draft = self.drafts.get(column)
+        local values = draft.cells.bools()
+        if !self.claim(draft, 1) { return false }
+        values.push(v)
+        return true
+    }
+
+    /// False too for a text above 1 GiB.
+    fn setText(self, column: usize, v: *String) -> bool { return self.setView(column, v.asStr()) }
+
+    fn setView(self, column: usize, v: str) -> bool {
+        local draft = self.drafts.get(column)
+        local texts = draft.cells.texts()
+        if v.len > MAX_BYTES || !self.claim(draft, v.len + 4) { return false }
+        draft.lookup.add(texts, v)
+        return true
+    }
+
+    /// Takes the value of a row of a decoded block, without a copy in between; for merging segments. False when it is null.
+    fn copy(self, column: usize, block: *Block, row: usize) -> bool {
+        if block.isNull(row) { return false }
+        switch self.drafts.get(column).kind {
+            case ColumnType.Int { return self.setInt(column, block.intAt(row)) }
+            case ColumnType.Float { return self.setFloat(column, block.floatAt(row)) }
+            case ColumnType.Bool { return self.setBool(column, block.boolAt(row)) }
+            case ColumnType.Text { return self.setView(column, block.textAt(row)) }
+        }
+    }
+
+    /// Marks the value of the open row in `draft` as there; false when it is already.
+    fn claim(self, draft: *Draft, bytes: usize) -> bool {
+        if draft.present.length() > self.openRows { return false }
+        draft.fillTo(self.openRows)
+        draft.present.push(true)
+        self.openBytes += bytes
+        return true
+    }
+
+    /// Ends the row. Columns without a value are null in it.
+    fn endRow(self) {
+        self.openRows++
+        if self.openRows >= self.groupRows || self.openRows >= MAX_GROUP_ROWS || self.openBytes >= self.groupBytes
+            || self.openBytes >= MAX_BYTES { self.closeGroup() }
+    }
+
+    fn closeGroup(self) {
+        if self.openRows == 0 { return }
+        for draft in self.drafts { draft.close(self.openRows, self.level) }
+        self.groups.push(self.openRows)
+        self.closedRows += self.openRows
+        self.openRows = 0
+        self.openBytes = 0
+    }
+
+    /// The rows so far.
+    fn rows(self) -> usize { return self.closedRows + self.openRows }
+
+    /// About how large the segment would be now: finished blocks count as stored, the open group without compression.
+    fn size(self) -> usize {
+        local total = self.openBytes
+        for draft in self.drafts { total += draft.bytes.length() + draft.blooms.length() }
+        return total
+    }
+
+    /// The segment. The writer is empty after it and can build another one; values of a row that was not ended are lost.
+    fn finish(self) -> String {
+        self.closeGroup()
+        local footer = Footer { groups: self.groups.clone(), columns: Vec<ColumnInfo>() }
+        local out = String()
+        out.reserve(self.size() + 65536)
+        putHead(&out)
+        for draft in self.drafts {
+            footer.columns.push(ColumnInfo {
+                name: draft.name.clone(), kind: draft.kind, offset: out.length() as u64, blocks: Vec<BlockInfo>(),
+                hasBloom: draft.hasBloom, bloomOffset: 0, bloomCrc: 0
+            })
+            out.append(&draft.bytes)
+        }
+        for draft, i in self.drafts {
+            local column = footer.columns.get(i)
+            while draft.blocks.length() > 0 { column.blocks.push(draft.blocks.pop()) }
+            column.blocks.reverse()
+            column.bloomOffset = out.length() as u64
+            column.bloomCrc = crc32c(draft.blooms.cstr(), draft.blooms.length())
+            out.append(&draft.blooms)
+        }
+        putFooter(&out, &footer)
+        self.drafts.clear()
+        self.groups.clear()
+        self.closedRows = 0
+        self.openRows = 0
+        self.openBytes = 0
+        return out
+    }
+}
+
+@test fn aRowTakesOneValueForAColumn() {
+    local w = SegmentWriter()
+    local a = w.column(&String("a"), ColumnType.Int)
+    assert!(w.column(&String("a"), ColumnType.Int) == a && w.column(&String("a"), ColumnType.Text) != a)
+    assert!(w.setInt(a, 1) && !w.setInt(a, 2))
+    w.endRow()
+    assert!(w.setInt(a, 3) && w.rows() == 1)
+}
+
+@test fn groupsEndWithRowsOrBytes() {
+    local w = SegmentWriter()
+    w.groupRows = 3
+    w.groupBytes = 100
+    local a = w.column(&String("a"), ColumnType.Text)
+    for i in 0..4 { w.endRow() }
+    assert!(w.groups.length() == 1 && w.openRows == 1)
+    w.setText(a, &String(200, b'x'))
+    w.endRow()
+    assert!(w.groups.length() == 2 && *w.groups.get(1) == 2 && w.openBytes == 0)
+}

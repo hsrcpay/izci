@@ -1,0 +1,7 @@
+[package]
+name = "xl-column"
+description = "Immutable column files with dictionaries, bit packing, min/max bounds and bloom filters"
+root = "src"
+
+[dependencies]
+"github.com/hasirciogluhq/xl-compress" = "v0.1.0"

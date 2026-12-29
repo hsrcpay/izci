@@ -8,7 +8,8 @@ from "alert/index" import Alerts
 from "auth/keys" import adminOf
 from "auth/throttle" import Throttle
 from "config" import Config, addSettings, readConfig
-from "http/index" import App, ServerInfo, addRoutes, loadDashboard
+from "http/index" import App, ServerInfo, addRoutes
+from "memory" import useOwnHeap
 from "name" import NAME, VERSION
 from "store/index" import Disk, Objects, S3, S3Settings, Store, StoreError, describe, openDisk
 
@@ -16,6 +17,7 @@ from "store/index" import Disk, Objects, S3, S3Settings, Store, StoreError, desc
 const LOCK_TRIES = 30
 
 @entry fn main(argc: i32, argv: **u8) -> i32 {
+    useOwnHeap()
     local app = Cmd(NAME, "Takes logs and traces in, keeps them on a disk or in S3, and searches them").version(VERSION)
     addSettings(app)
     app.run(serve)
@@ -78,22 +80,21 @@ fn serveFrom(objects: Objects, config: *Config, log: *Logger) -> i32 {
     app.queryTimeoutMs = config.queryTimeoutMs
     app.throttle = Throttle()
     app.info = infoOf(config)
-    app.dashboard = loadDashboard()
     local alerts = Alerts(&store, log, config.queryTimeoutMs, config.alertIntervalMs, config.alertAllowPrivate)
     app.alerts = &alerts
     local router = Router()
-    addRoutes(&router, &app, config.maxBody)
+    addRoutes(&router, &app)
     local server = Server(&router)
     server.host = config.host.asStr()
     server.port = config.port
     server.threads = config.threads
-    server.maxBody = config.maxBody
+    server.limits.maxBody = config.maxBody as u64
     server.onListen = quiet
     info(log, "serving", field("version", VERSION), field("host", &config.host), field("port", config.port as u64))
     alerts.start()
     local code = server.run()
     alerts.stop()                   // before the store, which it uses
-    store.stop()                    // no request is left that waits for it
+    store.stop()                    // no request is left that waits for it; writes out what is only in the journal
     info(log, "stopped")
     return code
 }

@@ -88,9 +88,9 @@ class Server:
         self.process.send_signal(signal.SIGKILL)
         self.process.wait()
 
-    def stop(self):
-        self.process.send_signal(signal.SIGTERM)
-        check(self.process.wait(20) == 0, "SIGTERM must end the server with 0")
+    def stop(self, sent=signal.SIGTERM):
+        self.process.send_signal(sent)
+        check(self.process.wait(20) == 0, f"{sent.name} must end the server with 0")
 
 
 def load(server, writer, acknowledged, stop):
@@ -166,6 +166,19 @@ def one_directory(program, args, env):
     first.stop()
     second.wait()
     second.stop()
+
+
+def flushes_at_the_end(program, root):
+    """A signal moves the journal into segments, so the catalog of a stopped server needs no journal entry."""
+    for turn, sent in enumerate((signal.SIGTERM, signal.SIGINT), 1):
+        server = Server(program, ["--data-dir", root]).wait()
+        check(server.send([{"timestamp": stamp(0), "message": "last words"}] * 10)[0] == 200, "sending")
+        server.stop(sent)
+        catalog = json.loads(open(f"{root}/catalog/{max(os.listdir(root + '/catalog'))}").read())
+        check(catalog["journalFrom"] > int(max(os.listdir(root + "/journal"))), f"{sent.name} leaves the journal: {catalog['journalFrom']}")
+    server = Server(program, ["--data-dir", root]).wait()
+    check(server.query(aggregates=[{"fn": "count"}])["groups"][0]["count"] == 20, "the rows after two stops")
+    server.stop()
 
 
 def api(program, args, env):
@@ -559,6 +572,7 @@ def main():
             api(program, ["--data-dir", root + "/api"], {})
             alerts(program, ["--data-dir", root + "/alerts"], {})
             one_directory(program, ["--data-dir", root + "/api"], {})
+            flushes_at_the_end(program, root + "/flush")
             n = survives_kills(program, ["--data-dir", root + "/kill"], {})
     else:
         endpoint = sys.argv[3]

@@ -1,0 +1,21 @@
+// Where the bytes of a segment come from: a file, a bucket, memory.
+from "std" import String, Result, format
+
+export interface Source {
+    /// Appends exactly the `n` bytes from `offset` on to `out`, or gives the text of the failure.
+    fn read(self, offset: u64, n: usize, out: *String) -> Result<bool, String>
+}
+
+/// A segment in memory. The String must outlive it.
+export class Memory {
+    data: *String
+    fn init(self, data: *String) { self.data = data }
+}
+impl Source for Memory {
+    fn read(self, offset: u64, n: usize, out: *String) -> Result<bool, String> {
+        local size = self.data.length() as u64
+        if offset > size || n as u64 > size - offset { return Result.Err(format("only {} bytes", size)) }
+        out.append(self.data.asStr()[offset as usize..offset as usize + n])
+        return Result.Ok(true)
+    }
+}

@@ -31,8 +31,11 @@ export class Part {
     }
 
     /// About the memory it takes.
-    fn size(self) -> usize { return self.bytes.length() + 512 + self.segment.groupCount() * self.segment.columnCount() * 160 }
+    fn size(self) -> usize { return self.bytes.length() + footerSize(&self.segment) }
 }
+
+/// About the memory that an open segment takes without its data.
+export fn footerSize(s: *Segment) -> usize { return 512 + s.groupCount() * s.columnCount() * 160 }
 
 /// Takes the rows that `w` holds, at least one.
 export fn partOf(stream: *String, w: *RowWriter) -> Result<Part, StoreError> {

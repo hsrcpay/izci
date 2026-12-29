@@ -3,7 +3,7 @@ name: ci
 # test/run.sh on Linux, with a local S3 service (https://hasirciogluhq.github.io/xlang-docs/compiler/ci/). Everything reaches main
 # through a pull request, so main is not tested again.
 #
-# The versions of the toolchain are fixed: std v2 takes HTTP and TLS out, and the packages in xlang.toml need them there.
+# The versions of the toolchain are fixed, because a new one can refuse code that an older one took. The Dockerfile has the same.
 
 on:
   pull_request:
@@ -21,9 +21,9 @@ jobs:
     uses: hasirciogluhq/xlang/.github/workflows/xl-ci.yml@ci-v0
     with:
       runners: '["ubuntu-24.04"]'
-      xl-version: v1.0.0-rc.15
-      xlc-version: v1.0.0-rc.22
-      std-version: v1.13.0
+      xl-version: v1.0.0-rc.17
+      xlc-version: v1.0.0-rc.32
+      std-version: v2.3.4
       run: |
         npm install -g bun@1.4.5
         python3 -m venv "$RUNNER_TEMP/moto"

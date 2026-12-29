@@ -1,0 +1,118 @@
+// Whole numbers as the distance from the least one, or from the number before. Distances are divided by what they have in common:
+// times in nanoseconds that come from a clock with milliseconds lose six useless digits that way. All arithmetic wraps.
+from "std" import String, Vec, assert
+from "bits" import Packer, packedSize, unpack, widthOf
+from "wire" import Cursor, putNumber, putSigned
+
+/// How the values follow from the packed numbers.
+export enum IntForm { Offsets, Deltas }
+
+/// Packed numbers `x` stand for `base + unit * x`.
+struct Shape { base: i64, unit: u64, width: u32 }
+
+fn common(a: u64, b: u64) -> u64 {
+    while b != 0 {
+        local rest = a % b
+        a = b
+        b = rest
+    }
+    return a
+}
+
+/// The shape of `values`, or of the steps between them.
+fn shapeOf(values: []i64, form: IntForm) -> Shape {
+    local first: usize = form == IntForm.Deltas ? 1 : 0
+    if values.len <= first { return Shape { base: 0, unit: 0, width: 0 } }
+    local low = item(values, form, first)
+    local high = low
+    for i in first..values.len {
+        local v = item(values, form, i)
+        if v < low { low = v }
+        if v > high { high = v }
+    }
+    local unit: u64 = 0
+    for i in first..values.len {
+        if unit == 1 { break }
+        unit = common(item(values, form, i) as u64 - low as u64, unit)
+    }
+    return Shape { base: low, unit: unit, width: unit == 0 ? 0 : widthOf((high as u64 - low as u64) / unit) }
+}
+
+fn item(values: []i64, form: IntForm, i: usize) -> i64 {
+    return form == IntForm.Deltas ? values[i] - values[i - 1] : values[i]
+}
+
+/// Appends `values` in the shorter form and says which.
+export fn putInts(out: *String, values: []i64) -> IntForm {
+    local offsets = shapeOf(values, IntForm.Offsets)
+    local deltas = shapeOf(values, IntForm.Deltas)
+    local form = deltas.width < offsets.width ? IntForm.Deltas : IntForm.Offsets
+    local shape = form == IntForm.Deltas ? deltas : offsets
+    local first: usize = 0
+    if form == IntForm.Deltas {
+        putSigned(out, values[0])
+        first = 1
+    }
+    putSigned(out, shape.base)
+    putNumber(out, shape.unit)
+    out.push(shape.width as u8)
+    local packer = Packer.to(out, shape.width)
+    for i in first..values.len {
+        packer.put(shape.unit == 0 ? 0 : (item(values, form, i) as u64 - shape.base as u64) / shape.unit)
+    }
+    packer.finish()
+    return form
+}
+
+/// Appends `n` values, at least one, to `values`; nothing when they are not there.
+export fn takeInts(c: *Cursor, n: usize, form: IntForm, values: *Vec<i64>) {
+    local last = form == IntForm.Deltas ? c.signed() : 0
+    local base = c.signed()
+    local unit = c.number()
+    local width = c.byte() as u32
+    if width > 64 { c.ok = false }
+    local count = form == IntForm.Deltas ? n - 1 : n
+    local start = c.take(packedSize(count, width))
+    if !c.ok { return }
+    values.reserve(values.length() + n)
+    local p = &c.data.ptr[start]
+    if form == IntForm.Deltas { values.push(last) }
+    for i in 0..count {
+        local v = base + (unit * unpack(p, i, width)) as i64
+        if form == IntForm.Deltas {
+            last += v
+            v = last
+        }
+        values.push(v)
+    }
+}
+
+// An ordinary build checks tests too, so those that need these helpers stand here with them.
+#if test
+define LEAST = -9223372036854775807 - 1
+define MOST = 9223372036854775807
+
+fn comeBack(values: []i64) -> usize {
+    local out = String()
+    local form = putInts(&out, values)
+    local back = Vec<i64>()
+    local c = Cursor.over(&out, 0, out.length())
+    takeInts(&c, values.len, form, &back)
+    assert!(c.ok && c.at == c.end && back.length() == values.len)
+    for v, i in back { assert!(*v == values[i]) }
+    return out.length()
+}
+
+@test fn intsComeBack() {
+    local extremes: [i64; 6] = [LEAST, MOST, 0, -1, MOST, LEAST]
+    for n in 1 as usize..=6 { comeBack(extremes[..n]) }
+    local equal: [i64; 100] = [-5; 100]
+    comeBack(equal[..])
+}
+
+@test fn timesOfMillisecondsAreShort() {
+    local times = Vec<i64>()
+    for i in 0 as i64..1000 { times.push(1766700000000000000 + (i * 37 + i % 5) * 1000000) }
+    assert!(comeBack(times.asSlice()) < 1000)       // eight bytes each before, less than one now
+}
+#endif

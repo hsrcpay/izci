@@ -8,6 +8,8 @@ from "row" import Field, Row, TIME, LEVEL, MESSAGE, SERVICE, TRACE_ID, SPAN_ID, 
 export const REST = "_rest"
 /// A segment has at most this many columns, the one above included.
 export const MAX_COLUMNS = 256
+/// A group of rows ends with this many bytes. Whoever reads a row has its group unpacked in memory.
+const GROUP_BYTES: usize = 2097152
 
 export fn kindOf(v: *Value) -> ColumnType {
     switch *v {
@@ -52,6 +54,7 @@ export class RowWriter {
     fn init(self, level: i32) {
         self.out = SegmentWriter()
         self.out.level = level
+        self.out.groupBytes = GROUP_BYTES
         self.columns = HashMap<String, usize>()
         self.names = Vec<String>()
         self.kinds = Vec<ColumnType>()

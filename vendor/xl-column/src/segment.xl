@@ -1,0 +1,122 @@
+// Reads a segment: its end first, then only the blocks that a query needs.
+from "std" import String, Vec, Option, Result, crc32c, format
+from "block" import Block, BlockInfo, decodeBlock
+from "bloom" import Blooms
+from "error" import ColumnError
+from "footer" import ColumnInfo, Footer, HEAD_BYTES, TAIL_BYTES, parseFooter, parseTail
+from "source" import Source
+from "value" import ColumnType, Range, Value, overlaps
+
+/// The first request asks for this much of the end, which holds most footers. One request less counts on S3.
+const FIRST_READ = 65536
+
+/// The footer of a segment. It holds no data and never changes, so it can be cached, and threads may share it. Every method that reads
+/// takes the source again. Numbers of columns and groups that do not exist panic.
+export class Segment {
+    footer: Footer
+
+    fn init(self, footer: Footer) { self.footer = footer }
+
+    fn rows(self) -> usize {
+        local n: usize = 0
+        for rows in self.footer.groups { n += *rows }
+        return n
+    }
+
+    fn groupCount(self) -> usize { return self.footer.groups.length() }
+
+    fn groupRows(self, group: usize) -> usize { return *self.footer.groups.get(group) }
+
+    fn columnCount(self) -> usize { return self.footer.columns.length() }
+
+    fn name(self, column: usize) -> *String { return &self.footer.columns.get(column).name }
+
+    fn kind(self, column: usize) -> ColumnType { return self.footer.columns.get(column).kind }
+
+    /// The column with this name and type.
+    fn find(self, name: *String, kind: ColumnType) -> Option<usize> {
+        for column, i in self.footer.columns { if column.kind == kind && column.name.equals(name) { return Option.Some(i) } }
+        return Option.None
+    }
+
+    /// How many rows of the group have no value.
+    fn nulls(self, column: usize, group: usize) -> usize { return self.info(column, group).nulls }
+
+    /// The bounds of the values of a block; `None` when there are none or they are not known.
+    fn range(self, column: usize, group: usize) -> *Option<Range> { return &self.info(column, group).range }
+
+    /// False when no row of the group has a value between `low` and `high`, both included; `None` leaves a side open.
+    fn mayMatch(self, column: usize, group: usize, low: *Option<Value>, high: *Option<Value>) -> bool {
+        local info = self.info(column, group)
+        if info.nulls == self.groupRows(group) { return false }
+        switch info.range {
+            case Option.Some(range) { return overlaps(&range, low, high) }
+            case Option.None { return true }
+        }
+    }
+
+    /// The bytes that `readBlocks` would read.
+    fn blockBytes(self, column: usize, first: usize, count: usize) -> usize {
+        local n: usize = 0
+        for group in first..first + count { n += self.info(column, group).stored }
+        return n
+    }
+
+    /// The decoded blocks of `count` groups from `first` on, with one read, or none when they have no values.
+    fn readBlocks(self, source: Source, column: usize, first: usize, count: usize) -> Result<Vec<Block>, ColumnError> {
+        local owner = self.footer.columns.get(column)
+        local bytes = readExact(source, owner.offset + self.blockBytes(column, 0, first) as u64, self.blockBytes(column, first, count))?
+        local out = Vec<Block>()
+        local at: usize = 0
+        for group in first..first + count {
+            local info = self.info(column, group)
+            local place = format("column `{}`, group {}", &owner.name, group)
+            out.push(decodeBlock(owner.kind, self.groupRows(group), info, &bytes, at, &place)?)
+            at += info.stored
+        }
+        return Result.Ok(out)
+    }
+
+    /// The bloom filters of a column, with one read; `None` when it was written without.
+    fn readBlooms(self, source: Source, column: usize) -> Result<Option<Blooms>, ColumnError> {
+        local owner = self.footer.columns.get(column)
+        if !owner.hasBloom { return Result.Ok(Option.None) }
+        local ends = Vec<usize>()
+        local size: usize = 0
+        for info in owner.blocks {
+            size += info.bloom
+            ends.push(size)
+        }
+        local bytes = readExact(source, owner.bloomOffset, size)?
+        if crc32c(bytes.cstr(), size) != owner.bloomCrc {
+            return Result.Err(ColumnError.Corrupt(format("bloom filters of column `{}`", &owner.name)))
+        }
+        return Result.Ok(Option.Some(Blooms(bytes, ends)))
+    }
+
+    fn info(self, column: usize, group: usize) -> *BlockInfo { return self.footer.columns.get(column).blocks.get(group) }
+}
+
+/// Reads the footer of a segment of `size` bytes, with one read or, when it has many columns and groups, two.
+export fn openSegment(source: Source, size: u64) -> Result<Segment, ColumnError> {
+    if size < HEAD_BYTES + TAIL_BYTES { return Result.Err(ColumnError.NotASegment) }
+    local first = size < FIRST_READ ? size as usize : FIRST_READ
+    local end = readExact(source, size - first as u64, first)?
+    local (length, crc) = parseTail(&end.slice(first - TAIL_BYTES, TAIL_BYTES))?
+    if length as u64 > size - (HEAD_BYTES + TAIL_BYTES) { return Result.Err(ColumnError.Corrupt(String("size of the footer"))) }
+    local start = size - TAIL_BYTES - length as u64
+    local footer = length + TAIL_BYTES <= first ? end.slice(first - TAIL_BYTES - length, length) : readExact(source, start, length)?
+    if crc32c(footer.cstr(), length) != crc { return Result.Err(ColumnError.Corrupt(String("checksum of the footer"))) }
+    return Result.Ok(Segment(parseFooter(&footer, start)?))
+}
+
+fn readExact(source: Source, offset: u64, n: usize) -> Result<String, ColumnError> {
+    local out = String()
+    if n == 0 { return Result.Ok(out) }
+    switch source.read(offset, n, &out) {
+        case Result.Ok(done) { }
+        case Result.Err(cause) { return Result.Err(ColumnError.Unreadable(cause)) }
+    }
+    if out.length() != n { return Result.Err(ColumnError.Unreadable(format("{} bytes instead of {}", out.length(), n))) }
+    return Result.Ok(out)
+}

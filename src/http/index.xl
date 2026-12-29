@@ -1,5 +1,5 @@
 // The HTTP API: which path goes to which handler. docs/api.md describes it.
-from "github.com/hasirciogluhq/xl-web" import Decompress, Next, Problem, Request, Response, Router, compress, problem, recover, secureHeaders, text
+from "github.com/hasirciogluhq/xl-web" import Compress, Decompress, Next, Problem, Request, Response, Router, problem, recover, secureHeaders, text
 from "std" import Result
 from "alerts" import deleteChannel, deleteRule, getChannels, getHistory, getRules, postChannel, postRule, putRule, testChannel
 from "app" import App, failures
@@ -12,15 +12,14 @@ from "session" import deleteSession, getSession, postSession, putPassword
 from "users" import deleteUser, getUsers, patchUser, postUser
 
 export { App, ServerInfo } from "app"
-export { loadDashboard } from "dashboard"
 
-/// Adds the layers and the routes. `maxBody` bounds a request body after it is unpacked. `app` outlives the router.
-export fn addRoutes(router: *Router, app: *App, maxBody: usize) {
+/// Adds the layers and the routes. `Server.limits.maxBody` bounds a request body, also after it is unpacked. `app` outlives the router.
+export fn addRoutes(router: *Router, app: *App) {
     router.use(move |req: *Request, next: *Next| failures(app, req, next))
     router.use(recover)
     router.use(secureHeaders)
-    router.use(compress)
-    router.use(Decompress(maxBody))
+    router.use(Compress())
+    router.use(Decompress())
 
     router.post("/api/v1/ingest", move |req: *Request| postRecords(app, req))
     router.post("/v1/logs", move |req: *Request| postOtlpLogs(app, req))
@@ -54,8 +53,8 @@ export fn addRoutes(router: *Router, app: *App, maxBody: usize) {
     router.post("/api/v1/alerts/channels/:id/test", move |req: *Request| testChannel(app, req))
     router.get("/api/v1/alerts/history", move |req: *Request| getHistory(app, req))
     router.get("/api/v1/server", move |req: *Request| getServer(app, req))
-    router.get("/", move |req: *Request| dashboardFile(&app.dashboard, req))
-    router.get("/*path", move |req: *Request| dashboardFile(&app.dashboard, req))
+    router.get("/", |req: *Request| dashboardFile(req))
+    router.get("/*path", |req: *Request| dashboardFile(req))
     router.get("/health", |req: *Request| "ok\n")
     router.get("/ready", move |req: *Request| -> Result<Response, Problem> {
         if app.store.isHealthy() { return Result.Ok(text("ok\n")) }
